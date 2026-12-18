@@ -1,0 +1,26 @@
+# Dependencies & OS junk
+node_modules/
+__MACOSX/
+._*
+
+# Compiled binaries & build artifacts (rebuild using packaging/build-installer.ps1)
+*.exe
+!packaging/*.exe.manifest
+
+# Sensitive credentials & local config (use print-worker-config.example.json as template)
+print-worker-config.json
+packaging/print-worker-config.json
+printerSetting/print-worker-config.json
+
+# Runtime state & logs
+heartbeat.json
+.recent_tables.json
+.customer_addresses.json
+.processed_jobs*.json
+last_job.json
+*.lock
+logs/
+
+# Test outputs, temporary files & local baseline
+Testing/
+scratch/

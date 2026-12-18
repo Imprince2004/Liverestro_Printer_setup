@@ -1,0 +1,24 @@
+{
+  "api_url": "https://pos.liverestro.com/api/v1",
+  "printer_token": "YOUR_64_CHAR_HEX_PRINTER_TOKEN",
+  "restaurant_id": 0,
+  "restaurant_name": "Your Restaurant Name",
+  "instagram_handle": "",
+  "bill_slogan": "",
+  "logo_path": "",
+  "printer_name": "Your Bill Printer",
+  "bill_printer_name": "Your Bill Printer",
+  "kot_printer_name": "Your KOT Printer",
+  "kot_print_to_both": false,
+  "bar_printer_name": "",
+  "delivery_printer_name": "",
+  "default_table": "",
+  "printers": {
+    "Default Bill Printer": "Your Bill Printer",
+    "Bill Printer": "Your Bill Printer",
+    "Counter Printer": "Your Bill Printer",
+    "Kitchen Printer": "Your KOT Printer",
+    "KOT Printer": "Your KOT Printer"
+  },
+  "polling_interval": 150
+}

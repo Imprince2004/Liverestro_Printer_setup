@@ -1,0 +1,1101 @@
+using System;
+using System.Drawing;
+using System.Windows.Forms;
+using System.IO;
+using System.Reflection;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Microsoft.Win32;
+
+[assembly: AssemblyTitle("Printer Bridge Setup")]
+[assembly: AssemblyDescription("Installation wizard for Printer Bridge Service.")]
+[assembly: AssemblyConfiguration("")]
+[assembly: AssemblyCompany("LiveRestro POS Systems")]
+[assembly: AssemblyProduct("Printer Bridge")]
+[assembly: AssemblyCopyright("Copyright © 2026 LiveRestro POS Systems")]
+[assembly: AssemblyTrademark("")]
+[assembly: AssemblyCulture("")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
+
+
+public class PrinterBridgeSetup : Form
+{
+    private Panel headerPanel;
+    private Label headerTitle;
+    private Panel contentPanel;
+    private Panel footerPanel;
+    
+    private Button btnCancel;
+    private Button btnBack;
+    private Button btnNext; 
+    
+    // Panels for steps
+    private Panel panelWelcome;
+    private Panel panelConfig;
+    private Panel panelInstall;
+    private Panel panelComplete;
+    
+    private int currentStep = 1;
+    
+    // Config controls
+    private TextBox txtRestaurantId;
+    private TextBox txtPrinterToken;
+    private Label lblValStatus;
+    private Button btnValidate;
+    private bool isValidated = false;
+    private ComboBox cmbBillPrinter;
+    private ComboBox cmbKotPrinter;
+    private Panel pnlPrintersList;
+    private System.Collections.Generic.Dictionary<string, ComboBox> printerRoleSelectors = new System.Collections.Generic.Dictionary<string, ComboBox>();
+    private TextBox txtBillSlogan;
+    private TextBox txtLogoPath;
+    private Button btnBrowseLogo;
+    
+    // Install controls
+    private TextBox txtProgress;
+    private Label lblAction;
+    private Button btnBeginInstall;
+    private bool isInstalling = false;
+    
+    // Complete controls
+    private Label lblCompleteText;
+    private Label lblResIdDetail;
+    
+    private string validatedRestaurantId = "";
+    private string validatedToken = "";
+
+    public PrinterBridgeSetup()
+    {
+        this.Text = "Printer Bridge Setup";
+        this.Size = new Size(500, 500);
+        this.FormBorderStyle = FormBorderStyle.FixedDialog;
+        this.MaximizeBox = false;
+        this.MinimizeBox = false;
+        this.StartPosition = FormStartPosition.CenterScreen;
+        
+        InitializeLayout();
+        ShowStep(1);
+    }
+
+    private void InitializeLayout()
+    {
+        // Header Panel
+        headerPanel = new Panel();
+        headerPanel.Dock = DockStyle.Top;
+        headerPanel.Height = 60;
+        headerPanel.BackColor = Color.FromArgb(41, 128, 185);
+        
+        headerTitle = new Label();
+        headerTitle.Text = "Printer Bridge Setup";
+        headerTitle.Font = new Font("Segoe UI", 16, FontStyle.Bold);
+        headerTitle.ForeColor = Color.White;
+        headerTitle.Location = new Point(15, 15);
+        headerTitle.AutoSize = true;
+        headerPanel.Controls.Add(headerTitle);
+        
+        // Footer Panel
+        footerPanel = new Panel();
+        footerPanel.Dock = DockStyle.Bottom;
+        footerPanel.Height = 50;
+        footerPanel.BackColor = Color.FromArgb(240, 240, 240);
+        
+        btnCancel = new Button();
+        btnCancel.Text = "Cancel";
+        btnCancel.Location = new Point(400, 12);
+        btnCancel.Click += (s, e) => this.Close();
+        
+        btnNext = new Button();
+        btnNext.Text = "Next >";
+        btnNext.Location = new Point(315, 12);
+        btnNext.Click += btnNext_Click;
+        
+        btnBack = new Button();
+        btnBack.Text = "< Back";
+        btnBack.Location = new Point(230, 12);
+        btnBack.Click += btnBack_Click;
+        
+        footerPanel.Controls.Add(btnCancel);
+        footerPanel.Controls.Add(btnNext);
+        footerPanel.Controls.Add(btnBack);
+        
+        // Content Panel
+        contentPanel = new Panel();
+        contentPanel.Dock = DockStyle.Fill;
+        contentPanel.Padding = new Padding(15);
+        
+        this.Controls.Add(contentPanel);
+        this.Controls.Add(headerPanel);
+        this.Controls.Add(footerPanel);
+        
+        BuildWelcomePanel();
+        BuildConfigPanel();
+        BuildInstallPanel();
+        BuildCompletePanel();
+    }
+
+    private void BuildWelcomePanel()
+    {
+        panelWelcome = new Panel();
+        panelWelcome.Dock = DockStyle.Fill;
+        
+        Label lblWelcome = new Label();
+        lblWelcome.Text = "Welcome to Printer Bridge Setup";
+        lblWelcome.Font = new Font("Segoe UI", 14, FontStyle.Bold);
+        lblWelcome.Location = new Point(10, 10);
+        lblWelcome.AutoSize = true;
+        
+        Label lblDesc = new Label();
+        lblDesc.Text = "This wizard will guide you through the process of installing the Printer Bridge service.\r\n\r\n" +
+                       "The Printer Bridge runs as a background Windows Service to automatically poll for print jobs and print receipts.\r\n\r\n" +
+                       "Click Next to configure credentials and begin the installation.";
+        lblDesc.Font = new Font("Segoe UI", 10);
+        lblDesc.Location = new Point(10, 50);
+        lblDesc.Size = new Size(450, 180);
+        
+        panelWelcome.Controls.Add(lblWelcome);
+        panelWelcome.Controls.Add(lblDesc);
+    }
+
+    private void BuildConfigPanel()
+    {
+        panelConfig = new Panel();
+        panelConfig.Dock = DockStyle.Fill;
+        
+        Label lblTitle = new Label();
+        lblTitle.Text = "Credential Printer Configuration";
+        lblTitle.Font = new Font("Segoe UI", 12, FontStyle.Bold);
+        lblTitle.Location = new Point(10, 5);
+        lblTitle.AutoSize = true;
+        
+        Label lblRestId = new Label();
+        lblRestId.Text = "Restaurant ID:";
+        lblRestId.Location = new Point(10, 38);
+        lblRestId.AutoSize = true;
+        
+        txtRestaurantId = new TextBox();
+        txtRestaurantId.Text = "";
+        txtRestaurantId.Location = new Point(130, 35);
+        txtRestaurantId.Size = new Size(320, 22);
+        txtRestaurantId.TextChanged += (s, e) => ResetValidation();
+        
+        Label lblToken = new Label();
+        lblToken.Text = "Printer Token:";
+        lblToken.Location = new Point(10, 70);
+        lblToken.AutoSize = true;
+        
+        txtPrinterToken = new TextBox();
+        txtPrinterToken.Text = "";
+        txtPrinterToken.Location = new Point(130, 67);
+        txtPrinterToken.Size = new Size(320, 22);
+        txtPrinterToken.TextChanged += (s, e) => ResetValidation();
+        
+        btnValidate = new Button();
+        btnValidate.Text = "Validate Credentials";
+        btnValidate.Location = new Point(130, 98);
+        btnValidate.Size = new Size(150, 25);
+        btnValidate.Click += btnValidate_Click;
+        
+        lblValStatus = new Label();
+        lblValStatus.Text = "Status: Credentials Not Checked";
+        lblValStatus.ForeColor = Color.OrangeRed;
+        lblValStatus.Location = new Point(130, 128);
+        lblValStatus.Size = new Size(320, 25);
+        lblValStatus.Font = new Font("Segoe UI", 9, FontStyle.Bold);
+
+        Label lblPrintersHeader = new Label();
+        lblPrintersHeader.Text = "Detected Windows Printers (Select Printing Purpose):";
+        lblPrintersHeader.Location = new Point(10, 155);
+        lblPrintersHeader.AutoSize = true;
+        lblPrintersHeader.Font = new Font("Segoe UI", 9, FontStyle.Bold);
+
+        pnlPrintersList = new Panel();
+        pnlPrintersList.Location = new Point(10, 178);
+        pnlPrintersList.Size = new Size(455, 92);
+        pnlPrintersList.AutoScroll = true;
+        pnlPrintersList.BorderStyle = BorderStyle.FixedSingle;
+        pnlPrintersList.BackColor = Color.White;
+
+        Label lblSlogan = new Label();
+        lblSlogan.Text = "Bill Slogan (Opt):";
+        lblSlogan.Location = new Point(10, 276);
+        lblSlogan.AutoSize = true;
+
+        txtBillSlogan = new TextBox();
+        txtBillSlogan.Location = new Point(130, 273);
+        txtBillSlogan.Size = new Size(335, 22);
+
+        Label lblLogo = new Label();
+        lblLogo.Text = "Bill Logo (Opt):";
+        lblLogo.Location = new Point(10, 304);
+        lblLogo.AutoSize = true;
+
+        txtLogoPath = new TextBox();
+        txtLogoPath.Location = new Point(130, 301);
+        txtLogoPath.Size = new Size(255, 22);
+        txtLogoPath.ReadOnly = true;
+
+        btnBrowseLogo = new Button();
+        btnBrowseLogo.Text = "Browse...";
+        btnBrowseLogo.Location = new Point(390, 300);
+        btnBrowseLogo.Size = new Size(75, 24);
+        btnBrowseLogo.Click += (s, ev) => {
+            using (OpenFileDialog ofd = new OpenFileDialog())
+            {
+                ofd.Filter = "Image Files (*.png;*.jpg;*.jpeg;*.bmp)|*.png;*.jpg;*.jpeg;*.bmp";
+                ofd.Title = "Select Restaurant Logo (Optional)";
+                if (ofd.ShowDialog() == DialogResult.OK)
+                {
+                    txtLogoPath.Text = ofd.FileName;
+                }
+            }
+        };
+
+        PopulatePrinters();
+        
+        panelConfig.Controls.Add(lblTitle);
+        panelConfig.Controls.Add(lblRestId);
+        panelConfig.Controls.Add(txtRestaurantId);
+        panelConfig.Controls.Add(lblToken);
+        panelConfig.Controls.Add(txtPrinterToken);
+        panelConfig.Controls.Add(btnValidate);
+        panelConfig.Controls.Add(lblValStatus);
+        panelConfig.Controls.Add(lblPrintersHeader);
+        panelConfig.Controls.Add(pnlPrintersList);
+        panelConfig.Controls.Add(lblSlogan);
+        panelConfig.Controls.Add(txtBillSlogan);
+        panelConfig.Controls.Add(lblLogo);
+        panelConfig.Controls.Add(txtLogoPath);
+        panelConfig.Controls.Add(btnBrowseLogo);
+    }
+
+    private void PopulatePrinters()
+    {
+        pnlPrintersList.Controls.Clear();
+        printerRoleSelectors.Clear();
+
+        int yPos = 6;
+        try
+        {
+            foreach (string p in System.Drawing.Printing.PrinterSettings.InstalledPrinters)
+            {
+                Label lblName = new Label();
+                lblName.Text = p;
+                lblName.Location = new Point(8, yPos + 4);
+                lblName.Size = new Size(255, 22);
+                lblName.Font = new Font("Segoe UI", 9, FontStyle.Regular);
+                lblName.AutoEllipsis = true;
+
+                ComboBox cmbRole = new ComboBox();
+                cmbRole.Location = new Point(270, yPos);
+                cmbRole.Size = new Size(160, 24);
+                cmbRole.DropDownStyle = ComboBoxStyle.DropDownList;
+                cmbRole.Items.Add("NONE");
+                cmbRole.Items.Add("ONLY BILL");
+                cmbRole.Items.Add("ONLY KOT");
+                cmbRole.Items.Add("BOTH KOT & BILL");
+
+                bool isVirtual = p.IndexOf("OneNote", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 p.IndexOf("PDF", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 p.IndexOf("XPS", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 p.IndexOf("Fax", StringComparison.OrdinalIgnoreCase) >= 0;
+                cmbRole.SelectedItem = isVirtual ? "NONE" : "BOTH KOT & BILL";
+
+                pnlPrintersList.Controls.Add(lblName);
+                pnlPrintersList.Controls.Add(cmbRole);
+                printerRoleSelectors[p] = cmbRole;
+
+                yPos += 30;
+            }
+        }
+        catch { }
+
+        if (printerRoleSelectors.Count == 0)
+        {
+            Label lblNone = new Label();
+            lblNone.Text = "No Windows printers detected.";
+            lblNone.Location = new Point(8, 10);
+            lblNone.AutoSize = true;
+            pnlPrintersList.Controls.Add(lblNone);
+        }
+    }
+
+    private void BuildInstallPanel()
+    {
+        panelInstall = new Panel();
+        panelInstall.Dock = DockStyle.Fill;
+        
+        lblAction = new Label();
+        lblAction.Text = "Click 'Install' to start installing components.";
+        lblAction.Font = new Font("Segoe UI", 10, FontStyle.Bold);
+        lblAction.Location = new Point(10, 5);
+        lblAction.AutoSize = true;
+        
+        btnBeginInstall = new Button();
+        btnBeginInstall.Text = "Install Printer Bridge";
+        btnBeginInstall.Location = new Point(10, 30);
+        btnBeginInstall.Size = new Size(180, 30);
+        btnBeginInstall.Font = new Font("Segoe UI", 9, FontStyle.Bold);
+        btnBeginInstall.Click += btnBeginInstall_Click;
+        
+        txtProgress = new TextBox();
+        txtProgress.Multiline = true;
+        txtProgress.ReadOnly = true;
+        txtProgress.ScrollBars = ScrollBars.Vertical;
+        txtProgress.Location = new Point(10, 75);
+        txtProgress.Size = new Size(450, 160);
+        txtProgress.BackColor = Color.Black;
+        txtProgress.ForeColor = Color.LightGreen;
+        txtProgress.Font = new Font("Consolas", 9);
+        
+        panelInstall.Controls.Add(lblAction);
+        panelInstall.Controls.Add(btnBeginInstall);
+        panelInstall.Controls.Add(txtProgress);
+    }
+
+    private void BuildCompletePanel()
+    {
+        panelComplete = new Panel();
+        panelComplete.Dock = DockStyle.Fill;
+        
+        lblCompleteText = new Label();
+        lblCompleteText.Text = "Printer Bridge installed successfully.";
+        lblCompleteText.Font = new Font("Segoe UI", 14, FontStyle.Bold);
+        lblCompleteText.ForeColor = Color.FromArgb(39, 174, 96);
+        lblCompleteText.Location = new Point(10, 10);
+        lblCompleteText.AutoSize = true;
+        
+        lblResIdDetail = new Label();
+        lblResIdDetail.Text = "Restaurant ID: ";
+        lblResIdDetail.Font = new Font("Segoe UI", 10, FontStyle.Bold);
+        lblResIdDetail.Location = new Point(10, 45);
+        lblResIdDetail.Size = new Size(450, 70);
+        
+        Label lblBackground = new Label();
+        lblBackground.Text = "Printer Bridge is running in the background\r\nand will automatically start with Windows.";
+        lblBackground.Font = new Font("Segoe UI", 10);
+        lblBackground.Location = new Point(10, 125);
+        lblBackground.Size = new Size(450, 50);
+        
+        panelComplete.Controls.Add(lblCompleteText);
+        panelComplete.Controls.Add(lblResIdDetail);
+        panelComplete.Controls.Add(lblBackground);
+    }
+
+    private void ShowStep(int step)
+    {
+        contentPanel.Controls.Clear();
+        currentStep = step;
+        
+        if (step == 1)
+        {
+            contentPanel.Controls.Add(panelWelcome);
+            btnBack.Enabled = false;
+            btnNext.Enabled = true;
+            btnNext.Text = "Next >";
+            btnCancel.Enabled = true;
+        }
+        else if (step == 2)
+        {
+            contentPanel.Controls.Add(panelConfig);
+            btnBack.Enabled = true;
+            btnNext.Enabled = isValidated;
+            btnNext.Text = "Next >";
+            btnCancel.Enabled = true;
+        }
+        else if (step == 3)
+        {
+            contentPanel.Controls.Add(panelInstall);
+            btnBack.Enabled = !isInstalling;
+            btnNext.Enabled = false;
+            btnNext.Text = "Next >";
+            btnCancel.Enabled = !isInstalling;
+        }
+        else if (step == 4)
+        {
+            contentPanel.Controls.Add(panelComplete);
+            btnBack.Visible = false;
+            btnNext.Enabled = true;
+            btnNext.Text = "Finish";
+            btnCancel.Visible = false;
+        }
+    }
+
+    private void btnNext_Click(object sender, EventArgs e)
+    {
+        if (currentStep < 3)
+        {
+            ShowStep(currentStep + 1);
+        }
+        else if (currentStep == 4)
+        {
+            this.Close();
+        }
+    }
+
+    private void btnBack_Click(object sender, EventArgs e)
+    {
+        if (currentStep > 1)
+        {
+            ShowStep(currentStep - 1);
+        }
+    }
+
+    private void ResetValidation()
+    {
+        isValidated = false;
+        btnNext.Enabled = false;
+        lblValStatus.Text = "Status: Credentials Changed. Validate again.";
+        lblValStatus.ForeColor = Color.OrangeRed;
+    }
+
+    private void btnValidate_Click(object sender, EventArgs e)
+    {
+        btnValidate.Enabled = false;
+        lblValStatus.Text = "Validating, please wait...";
+        lblValStatus.ForeColor = Color.DarkBlue;
+        string restIdInput = txtRestaurantId.Text;
+        string tokenInput = txtPrinterToken.Text;
+
+        System.Threading.ThreadPool.QueueUserWorkItem(_ => {
+            string errorMsg;
+            bool valid = ValidateCredentials(restIdInput, tokenInput, out errorMsg);
+            try
+            {
+                this.Invoke((MethodInvoker)delegate {
+                    if (valid)
+                    {
+                        isValidated = true;
+                        validatedRestaurantId = restIdInput.Trim();
+                        validatedToken = tokenInput.Trim();
+                        lblValStatus.Text = string.IsNullOrEmpty(errorMsg) ? "✓ Credentials Valid" : "✓ " + errorMsg;
+                        lblValStatus.ForeColor = string.IsNullOrEmpty(errorMsg) ? Color.Green : Color.DarkOrange;
+                        btnNext.Enabled = true;
+                    }
+                    else
+                    {
+                        isValidated = false;
+                        lblValStatus.Text = "❌ Validation Failed:\r\n" + errorMsg;
+                        lblValStatus.ForeColor = Color.Red;
+                        btnNext.Enabled = false;
+                    }
+                    btnValidate.Enabled = true;
+                });
+            }
+            catch { }
+        });
+    }
+
+    private bool ValidateCredentials(string restaurantId, string token, out string errorMsg)
+    {
+        errorMsg = "";
+        if (string.IsNullOrEmpty(restaurantId))
+        {
+            errorMsg = "Restaurant ID cannot be empty.";
+            return false;
+        }
+        if (string.IsNullOrEmpty(token))
+        {
+            errorMsg = "Printer Token cannot be empty.";
+            return false;
+        }
+
+        int idVal;
+        if (!int.TryParse(restaurantId.Trim(), out idVal))
+        {
+            errorMsg = "Restaurant ID must be a numeric value.";
+            return false;
+        }
+
+        // Validate Token format (64-character hex)
+        string cleanedToken = token.Trim();
+        if (cleanedToken.Length != 64)
+        {
+            errorMsg = "Printer Token must be exactly 64 characters long.";
+            return false;
+        }
+
+        foreach (char c in cleanedToken)
+        {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+            {
+                errorMsg = "Printer Token must be a valid hexadecimal key (0-9, a-f).";
+                return false;
+            }
+        }
+
+        try
+        {
+            System.Net.ServicePointManager.SecurityProtocol = (System.Net.SecurityProtocolType)3072 | System.Net.SecurityProtocolType.Tls;
+            string url = string.Format("https://pos.liverestro.com/api/v1/print-queue/{0}/pending", idVal);
+            var request = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+            request.Method = "GET";
+            request.Proxy = null;
+            request.Headers.Add("Authorization", "Bearer " + token.Trim());
+            request.Headers.Add("X-Printer-Token", token.Trim());
+            request.Timeout = 20000;
+            
+            using (var response = (System.Net.HttpWebResponse)request.GetResponse())
+            {
+                if (response.StatusCode == System.Net.HttpStatusCode.OK)
+                {
+                    return true;
+                }
+                else
+                {
+                    errorMsg = "Invalid response from server. Status code: " + response.StatusCode;
+                    return false;
+                }
+            }
+        }
+        catch (System.Net.WebException ex)
+        {
+            if (ex.Response != null)
+            {
+                var resp = (System.Net.HttpWebResponse)ex.Response;
+                int code = (int)resp.StatusCode;
+                if (resp.StatusCode == System.Net.HttpStatusCode.Unauthorized || resp.StatusCode == System.Net.HttpStatusCode.Forbidden)
+                {
+                    errorMsg = "Invalid credentials (HTTP " + code + ").";
+                    return false;
+                }
+                errorMsg = "HTTP " + code + " " + resp.StatusDescription;
+                return false;
+            }
+            errorMsg = "Offline/Timeout (Format Valid - Proceeding)";
+            return true;
+        }
+        catch (Exception)
+        {
+            errorMsg = "Offline/Timeout (Format Valid - Proceeding)";
+            return true;
+        }
+    }
+
+    private void LogProgress(string msg)
+    {
+        txtProgress.AppendText(msg + "\r\n");
+        this.Update();
+    }
+
+    private void btnBeginInstall_Click(object sender, EventArgs e)
+    {
+        isInstalling = true;
+        btnBeginInstall.Enabled = false;
+        btnBack.Enabled = false;
+        btnCancel.Enabled = false;
+        
+        Thread installThread = new Thread(DoInstallation);
+        installThread.Start();
+    }
+
+    private void DoInstallation()
+    {
+        try
+        {
+            string appDir = @"C:\Program Files\Printer Bridge";
+            
+            // Stop service and any lingering worker/service processes to release all file locks cleanly
+            try
+            {
+                ProcessStartInfo psiStop = new ProcessStartInfo("net", "stop PrinterBridge");
+                psiStop.CreateNoWindow = true;
+                psiStop.UseShellExecute = false;
+                Process p = Process.Start(psiStop);
+                if (p != null) p.WaitForExit(5000);
+            }
+            catch {}
+
+            try
+            {
+                foreach (var procName in new[] { "PrinterBridgeService", "node" })
+                {
+                    foreach (var proc in Process.GetProcessesByName(procName))
+                    {
+                        try
+                        {
+                            if (procName == "PrinterBridgeService" ||
+                                (proc.MainModule != null && proc.MainModule.FileName != null &&
+                                 proc.MainModule.FileName.StartsWith(appDir, StringComparison.OrdinalIgnoreCase)))
+                            {
+                                proc.Kill();
+                                proc.WaitForExit(2000);
+                            }
+                        }
+                        catch {}
+                    }
+                }
+            }
+            catch {}
+
+            if (!Directory.Exists(appDir)) Directory.CreateDirectory(appDir);
+            
+            // Create logs directory first to allow logging
+            string logsDir = Path.Combine(appDir, "logs");
+            try { if (!Directory.Exists(logsDir)) Directory.CreateDirectory(logsDir); } catch {}
+            
+            LogProgress("Installing Printer Bridge...");
+            WriteToLog(logsDir, "INFO", "Installation Started");
+            WriteToLog(logsDir, "INFO", "Credential Validation Successful");
+
+            // Extract node.exe and other files
+            LogProgress("Extracting application components...");
+            ExtractResource("node.exe", Path.Combine(appDir, "node.exe"));
+            ExtractResource("print-worker-restaurant.js", Path.Combine(appDir, "print-worker-restaurant.js"));
+            ExtractResource("raw-print.ps1", Path.Combine(appDir, "raw-print.ps1"));
+            ExtractResource("PrinterBridgeService.exe", Path.Combine(appDir, "PrinterBridgeService.exe"));
+            ExtractResource("Uninstall.exe", Path.Combine(appDir, "Uninstall.exe"));
+            
+            string zipPath = Path.Combine(appDir, "node_modules.zip");
+            ExtractResource("node_modules.zip", zipPath);
+
+            LogProgress("Installing required dependencies...");
+            string nmDir = Path.Combine(appDir, "node_modules");
+            if (!Directory.Exists(nmDir)) Directory.CreateDirectory(nmDir);
+            
+            try
+            {
+                using (var archive = System.IO.Compression.ZipFile.OpenRead(zipPath))
+                {
+                    bool hasRootFolder = false;
+                    foreach (var entry in archive.Entries)
+                    {
+                        if (entry.FullName.StartsWith("node_modules/", StringComparison.OrdinalIgnoreCase) ||
+                            entry.FullName.StartsWith("node_modules\\", StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasRootFolder = true;
+                            break;
+                        }
+                    }
+                    if (hasRootFolder)
+                    {
+                        System.IO.Compression.ZipFile.ExtractToDirectory(zipPath, appDir);
+                    }
+                    else
+                    {
+                        System.IO.Compression.ZipFile.ExtractToDirectory(zipPath, nmDir);
+                    }
+                }
+            }
+            catch
+            {
+                try { System.IO.Compression.ZipFile.ExtractToDirectory(zipPath, nmDir); } catch {}
+            }
+            
+            // Clean up zip
+            try { File.Delete(zipPath); } catch {}
+
+            LogProgress("Saving configuration...");
+            int restId = 1;
+            int.TryParse(validatedRestaurantId, out restId);
+            
+            string selectedBill = "";
+            string selectedKot = "";
+            bool kotPrintToBoth = false;
+            string billSlogan = "";
+            string sourceLogoPath = "";
+            this.Invoke((MethodInvoker)delegate {
+                if (txtBillSlogan != null) billSlogan = txtBillSlogan.Text.Trim();
+                if (txtLogoPath != null) sourceLogoPath = txtLogoPath.Text.Trim();
+                foreach (var kv in printerRoleSelectors)
+                {
+                    string pName = kv.Key;
+                    string role = kv.Value.SelectedItem != null ? kv.Value.SelectedItem.ToString() : "NONE";
+                    if (role == "ONLY BILL")
+                    {
+                        selectedBill = pName;
+                    }
+                    else if (role == "ONLY KOT")
+                    {
+                        selectedKot = pName;
+                    }
+                    else if (role == "BOTH KOT & BILL")
+                    {
+                        if (string.IsNullOrEmpty(selectedBill)) selectedBill = pName;
+                        if (string.IsNullOrEmpty(selectedKot)) selectedKot = pName;
+                        kotPrintToBoth = true;
+                    }
+                }
+            });
+
+            if (string.IsNullOrEmpty(selectedKot))
+            {
+                selectedKot = selectedBill;
+            }
+            if (string.IsNullOrEmpty(selectedBill))
+            {
+                selectedBill = selectedKot;
+            }
+            if (string.IsNullOrEmpty(selectedBill))
+            {
+                selectedBill = "TP 3260";
+                selectedKot = "TP 3260";
+            }
+
+            string existingRestName = "";
+            string existingInsta = "";
+            string existingBar = "";
+            string existingDelivery = "";
+            string cfgFile = Path.Combine(appDir, "print-worker-config.json");
+            if (File.Exists(cfgFile))
+            {
+                try
+                {
+                    string oldJson = File.ReadAllText(cfgFile);
+                    var mRest = System.Text.RegularExpressions.Regex.Match(oldJson, "\"restaurant_name\"\\s*:\\s*\"([^\"]*)\"");
+                    if (mRest.Success) existingRestName = mRest.Groups[1].Value;
+                    var mInsta = System.Text.RegularExpressions.Regex.Match(oldJson, "\"instagram_handle\"\\s*:\\s*\"([^\"]*)\"");
+                    if (mInsta.Success) existingInsta = mInsta.Groups[1].Value;
+                    var mBar = System.Text.RegularExpressions.Regex.Match(oldJson, "\"bar_printer_name\"\\s*:\\s*\"([^\"]*)\"");
+                    if (mBar.Success) existingBar = mBar.Groups[1].Value;
+                    var mDel = System.Text.RegularExpressions.Regex.Match(oldJson, "\"delivery_printer_name\"\\s*:\\s*\"([^\"]*)\"");
+                    if (mDel.Success) existingDelivery = mDel.Groups[1].Value;
+                }
+                catch {}
+            }
+
+            string savedLogoPath = "";
+            if (!string.IsNullOrEmpty(sourceLogoPath) && File.Exists(sourceLogoPath))
+            {
+                try
+                {
+                    string ext = Path.GetExtension(sourceLogoPath);
+                    savedLogoPath = Path.Combine(appDir, "logo" + ext);
+                    File.Copy(sourceLogoPath, savedLogoPath, true);
+                }
+                catch { savedLogoPath = ""; }
+            }
+
+            string configJson = string.Format(
+                "{{\r\n  \"api_url\": \"https://pos.liverestro.com/api/v1\",\r\n  \"printer_token\": \"{0}\",\r\n  \"restaurant_id\": {1},\r\n  \"restaurant_name\": \"{2}\",\r\n  \"instagram_handle\": \"{3}\",\r\n  \"bill_slogan\": \"{10}\",\r\n  \"logo_path\": \"{11}\",\r\n  \"printer_name\": \"{4}\",\r\n  \"bill_printer_name\": \"{5}\",\r\n  \"kot_printer_name\": \"{6}\",\r\n  \"kot_print_to_both\": {9},\r\n  \"bar_printer_name\": \"{7}\",\r\n  \"delivery_printer_name\": \"{8}\",\r\n  \"default_table\": \"Table-1\",\r\n  \"printers\": {{\r\n    \"_80Series2\": \"{5}\",\r\n    \"80Series\": \"{5}\",\r\n    \"Default Bill Printer\": \"{5}\",\r\n    \"Bill Printer\": \"{5}\",\r\n    \"Billing Printer\": \"{5}\",\r\n    \"Counter Printer\": \"{5}\",\r\n    \"Kitchen Printer\": \"{6}\",\r\n    \"KOT Printer\": \"{6}\",\r\n    \"Kitchen\": \"{6}\",\r\n    \"KOT\": \"{6}\"\r\n  }},\r\n  \"polling_interval\": 300\r\n}}",
+                validatedToken, restId, existingRestName.Replace("\"", "\\\""), existingInsta.Replace("\"", "\\\""), selectedBill.Replace("\"", "\\\""), selectedBill.Replace("\"", "\\\""), selectedKot.Replace("\"", "\\\""), existingBar.Replace("\"", "\\\""), existingDelivery.Replace("\"", "\\\""), kotPrintToBoth ? "true" : "false", billSlogan.Replace("\"", "\\\""), savedLogoPath.Replace("\\", "\\\\").Replace("\"", "\\\"")
+            );
+            
+            File.WriteAllText(Path.Combine(appDir, "print-worker-config.json"), configJson);
+            WriteToLog(logsDir, "INFO", "Configuration Saved");
+
+            LogProgress("Installing Windows Service...");
+            string binPath = Path.Combine(appDir, "PrinterBridgeService.exe");
+            bool installed = NativeServiceInstaller.InstallAndStartService("PrinterBridge", "Printer Bridge Service", binPath);
+            if (!installed)
+            {
+                WriteToLog(logsDir, "ERROR", "Failed to install Windows Service via Service Control Manager.");
+                throw new Exception("Failed to install Printer Bridge Windows Service.");
+            }
+            WriteToLog(logsDir, "INFO", "Service Installed and Started");
+
+            LogProgress("Registering uninstallation keys...");
+            RegisterUninstallKey(appDir);
+
+            LogProgress("Creating Start Menu shortcuts...");
+            try
+            {
+                string commonPrograms = Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms);
+                string startMenuDir = Path.Combine(commonPrograms, "Printer Bridge");
+                if (!Directory.Exists(startMenuDir))
+                {
+                    Directory.CreateDirectory(startMenuDir);
+                }
+
+                string uninstallLnk = Path.Combine(startMenuDir, "Uninstall Printer Bridge.lnk");
+                string targetExe = Path.Combine(appDir, "Uninstall.exe");
+                
+                Type shellType = Type.GetTypeFromCLSID(new Guid("72C24DD5-D70A-438B-8A42-98424B88AFB8"));
+                if (shellType != null)
+                {
+                    dynamic shell = Activator.CreateInstance(shellType);
+                    dynamic shortcut = shell.CreateShortcut(uninstallLnk);
+                    shortcut.TargetPath = targetExe;
+                    shortcut.Description = "Uninstall Printer Bridge";
+                    shortcut.WorkingDirectory = appDir;
+                    shortcut.Save();
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteToLog(logsDir, "WARNING", "Failed to create Start Menu shortcuts: " + ex.Message);
+            }
+
+            LogProgress("Installation complete!");
+            Thread.Sleep(1000);
+            
+            this.Invoke((MethodInvoker)delegate {
+                lblResIdDetail.Text = string.Format("Restaurant ID: {0}\r\nBill Printer: {1}\r\nKOT Printer: {2}", validatedRestaurantId, selectedBill, selectedKot);
+                ShowStep(4);
+            });
+        }
+        catch (Exception ex)
+        {
+            this.Invoke((MethodInvoker)delegate {
+                MessageBox.Show("Installation failed: " + ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                isInstalling = false;
+                btnBeginInstall.Enabled = true;
+                btnBack.Enabled = true;
+                btnCancel.Enabled = true;
+            });
+        }
+    }
+
+    private void ExtractResource(string resourceName, string outputPath)
+    {
+        // Read file stream from resources and write to output path
+        using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName))
+        {
+            if (stream == null)
+            {
+                throw new Exception("Manifest resource not found: " + resourceName);
+            }
+            string dir = Path.GetDirectoryName(outputPath);
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            
+            using (FileStream fileStream = new FileStream(outputPath, FileMode.Create, FileAccess.Write))
+            {
+                stream.CopyTo(fileStream);
+            }
+        }
+    }
+
+    private void ExtractZip(string zipPath, string destDir)
+    {
+        System.IO.Compression.ZipFile.ExtractToDirectory(zipPath, destDir);
+    }
+
+    private void RunCommand(string file, string args)
+    {
+        RunCommand(file, args, false);
+    }
+
+    private void RunCommand(string file, string args, bool ignoreError)
+    {
+        ProcessStartInfo psi = new ProcessStartInfo();
+        psi.FileName = file;
+        psi.Arguments = args;
+        psi.CreateNoWindow = true;
+        psi.UseShellExecute = false;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        
+        Process p = Process.Start(psi);
+        string stdout = p.StandardOutput.ReadToEnd();
+        string stderr = p.StandardError.ReadToEnd();
+        p.WaitForExit();
+        
+        if (p.ExitCode != 0 && !ignoreError)
+        {
+            throw new Exception(string.Format("Command '{0} {1}' failed with code {2}.\nStdout: {3}\nStderr: {4}", file, args, p.ExitCode, stdout, stderr));
+        }
+    }
+
+    private void RegisterUninstallKey(string appDir)
+    {
+        try
+        {
+            using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall", true))
+            {
+                if (key != null)
+                {
+                    using (RegistryKey appKey = key.CreateSubKey("PrinterBridge"))
+                    {
+                        appKey.SetValue("DisplayName", "Printer Bridge");
+                        appKey.SetValue("UninstallString", string.Format("\"{0}\"", Path.Combine(appDir, "Uninstall.exe")));
+                        appKey.SetValue("InstallLocation", appDir);
+                        appKey.SetValue("Publisher", "Printer Bridge");
+                        appKey.SetValue("DisplayVersion", "1.0.0");
+                        appKey.SetValue("NoModify", 1, RegistryValueKind.DWord);
+                        appKey.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+                    }
+                }
+            }
+        }
+        catch {}
+    }
+
+    private void WriteToLog(string logsDir, string level, string message)
+    {
+        try
+        {
+            string logPath = Path.Combine(logsDir, "bridge.log");
+            string timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            string sanitized = message;
+            if (validatedToken != null)
+            {
+                sanitized = message.Replace(validatedToken, "[REDACTED_TOKEN]");
+            }
+            File.AppendAllText(logPath, string.Format("[{0}] [{1}] {2}\r\n", timestamp, level.ToUpper(), sanitized));
+        }
+        catch {}
+    }
+
+
+    [STAThread]
+    public static void Main()
+    {
+        try
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new PrinterBridgeSetup());
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("Startup Error:\n\n" + ex.ToString(), "Printer Bridge Setup Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+}
+
+public static class NativeServiceInstaller
+{
+    private const uint SC_MANAGER_ALL_ACCESS = 0xF003F;
+    private const uint SERVICE_ALL_ACCESS = 0xF01FF;
+    private const uint SERVICE_WIN32_OWN_PROCESS = 0x00000010;
+    private const uint SERVICE_AUTO_START = 0x00000002;
+    private const uint SERVICE_ERROR_NORMAL = 0x00000001;
+    private const uint SERVICE_CONTROL_STOP = 0x00000001;
+    private const uint SERVICE_STOPPED = 0x00000001;
+    private const uint SERVICE_RUNNING = 0x00000004;
+
+    [DllImport("advapi32.dll", EntryPoint = "OpenSCManagerW", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenSCManager(string machineName, string databaseName, uint dwDesiredAccess);
+
+    [DllImport("advapi32.dll", EntryPoint = "CreateServiceW", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateService(
+        IntPtr hSCManager,
+        string lpServiceName,
+        string lpDisplayName,
+        uint dwDesiredAccess,
+        uint dwServiceType,
+        uint dwStartType,
+        uint dwErrorControl,
+        string lpBinaryPathName,
+        string lpLoadOrderGroup,
+        IntPtr lpdwTagId,
+        string lpDependencies,
+        string lpServiceStartName,
+        string lpPassword
+    );
+
+    [DllImport("advapi32.dll", EntryPoint = "OpenServiceW", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr OpenService(IntPtr hSCManager, string lpServiceName, uint dwDesiredAccess);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DeleteService(IntPtr hService);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ControlService(IntPtr hService, uint dwControl, ref SERVICE_STATUS lpServiceStatus);
+
+    [DllImport("advapi32.dll", EntryPoint = "StartServiceW", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool StartService(IntPtr hService, int dwNumServiceArgs, string[] lpServiceArgVectors);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool CloseServiceHandle(IntPtr hSCObject);
+
+    [DllImport("advapi32.dll", EntryPoint = "ChangeServiceConfig2W", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool ChangeServiceConfig2(IntPtr hService, uint dwInfoLevel, ref SERVICE_FAILURE_ACTIONS lpInfo);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SERVICE_STATUS
+    {
+        public uint dwServiceType;
+        public uint dwCurrentState;
+        public uint dwControlsAccepted;
+        public uint dwWin32ExitCode;
+        public uint dwServiceSpecificExitCode;
+        public uint dwCheckPoint;
+        public uint dwWaitHint;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SC_ACTION
+    {
+        public int Type; // 1 = SC_ACTION_RESTART
+        public uint Delay; // 10000ms
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SERVICE_FAILURE_ACTIONS
+    {
+        public uint dwResetPeriod; // 86400
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string lpRebootMsg;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string lpCommand;
+        public uint cActions;
+        public IntPtr lpsaActions;
+    }
+
+    public static bool InstallAndStartService(string serviceName, string displayName, string binPath)
+    {
+        IntPtr scm = OpenSCManager(null, null, SC_MANAGER_ALL_ACCESS);
+        if (scm == IntPtr.Zero) return false;
+
+        // Stop and delete existing service if present
+        IntPtr oldSvc = OpenService(scm, serviceName, SERVICE_ALL_ACCESS);
+        if (oldSvc != IntPtr.Zero)
+        {
+            SERVICE_STATUS status = new SERVICE_STATUS();
+            ControlService(oldSvc, SERVICE_CONTROL_STOP, ref status);
+            DeleteService(oldSvc);
+            CloseServiceHandle(oldSvc);
+            System.Threading.Thread.Sleep(1000);
+        }
+
+        string quotedBinPath = string.Format("\"{0}\"", binPath);
+        IntPtr svc = CreateService(
+            scm,
+            serviceName,
+            displayName,
+            SERVICE_ALL_ACCESS,
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_AUTO_START,
+            SERVICE_ERROR_NORMAL,
+            quotedBinPath,
+            null,
+            IntPtr.Zero,
+            null,
+            null,
+            null
+        );
+
+        if (svc == IntPtr.Zero)
+        {
+            CloseServiceHandle(scm);
+            return false;
+        }
+
+        // Configure auto-restart on crash
+        try
+        {
+            SC_ACTION action = new SC_ACTION();
+            action.Type = 1; // SC_ACTION_RESTART
+            action.Delay = 10000; // 10 seconds
+
+            IntPtr actionsPtr = Marshal.AllocHGlobal(Marshal.SizeOf(action));
+            try
+            {
+                Marshal.StructureToPtr(action, actionsPtr, false);
+                SERVICE_FAILURE_ACTIONS fa = new SERVICE_FAILURE_ACTIONS();
+                fa.dwResetPeriod = 86400;
+                fa.lpRebootMsg = null;
+                fa.lpCommand = null;
+                fa.cActions = 1;
+                fa.lpsaActions = actionsPtr;
+
+                ChangeServiceConfig2(svc, 2, ref fa); // 2 = SERVICE_CONFIG_FAILURE_ACTIONS
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(actionsPtr);
+            }
+        }
+        catch {}
+
+        StartService(svc, 0, null);
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        return true;
+    }
+}
+
