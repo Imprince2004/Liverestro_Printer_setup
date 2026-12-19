@@ -1,8 +1,8 @@
-param (
-    [Parameter(Mandatory = $true)]
-    [string]$FilePath,
+﻿param (
     [Parameter(Mandatory = $false)]
-    [string]$PrinterName,
+    [string]$FilePath = "",
+    [Parameter(Mandatory = $false)]
+    [string]$PrinterName = "",
     [Parameter(Mandatory = $false)]
     [string]$FontFamily = "Poppins",
     [Parameter(Mandatory = $false)]
@@ -20,17 +20,21 @@ param (
     [Parameter(Mandatory = $false)]
     [switch]$AutoCut,
     [Parameter(Mandatory = $false)]
-    [switch]$IsKOT
+    [switch]$IsKOT,
+    [Parameter(Mandatory = $false)]
+    [switch]$Daemon
 )
 
-if ($CustomerAddress -and ($CustomerAddress -match '^(?:https?:\/\/)?(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?$' -or $CustomerAddress -match '^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$')) {
-    $CustomerAddress = ""
+if (-not $Daemon -and -not $FilePath) {
+    Write-Error "FilePath is required"
+    exit 1
 }
 
 Add-Type -AssemblyName System.Drawing
 
-# Define RawPrinterHelper for ESC/POS commands (only compile when -AutoCut is requested)
-if ($AutoCut -and -not ([System.Management.Automation.PSTypeName]'RawPrinterHelper').Type) {
+# Reusable ESC/POS RawPrinterHelper (compiled at most once per process lifetime)
+function Ensure-RawPrinterHelper {
+    if (([System.Management.Automation.PSTypeName]'RawPrinterHelper').Type) { return }
     $rawPrinterCode = @"
 using System;
 using System.Runtime.InteropServices;
@@ -101,6 +105,10 @@ public class RawPrinterHelper
     } catch {}
 }
 
+if ($AutoCut) {
+    Ensure-RawPrinterHelper
+}
+
 function Clean-TableString {
     param([string]$raw, [string]$passedHall = '', [string]$passedTable = '')
     if (-not $raw -and -not $passedHall -and -not $passedTable) { return "" }
@@ -139,6 +147,15 @@ function Clean-TableString {
         $idx = $m.Index
         $zonePart = $text.Substring(0, $idx).Trim()
         $tablePart = $text.Substring($idx).Trim()
+        if (-not $zonePart -and $tablePart -match '/') {
+            $slashIdx = $tablePart.LastIndexOf('/')
+            $leftSide = $tablePart.Substring(0, $slashIdx).Trim()
+            $rightSide = $tablePart.Substring($slashIdx + 1).Trim()
+            if (($leftSide -match '\d') -and $rightSide -and ($rightSide -notmatch '\d')) {
+                $zonePart = $rightSide
+                $tablePart = $leftSide
+            }
+        }
     } elseif ($text -match '/') {
         $lastSlash = $text.LastIndexOf('/')
         $zonePart = $text.Substring(0, $lastSlash).Trim()
@@ -155,6 +172,13 @@ function Clean-TableString {
     } else {
         $zonePart = $text
         $tablePart = ""
+    }
+
+    # Handle reversed zone-second format like "4 / Non AC" or "Table 4 - Non AC"
+    if ($zonePart -and $tablePart -and ($zonePart -match '\d') -and ($tablePart -notmatch '\d') -and ($tablePart -notmatch '(?i)^(?:table|tab|null|undefined|none|[Nn])$')) {
+        $tmpZ = $tablePart
+        $tablePart = $zonePart
+        $zonePart = $tmpZ
     }
 
     if (-not $zonePart -and $passedHall) { $zonePart = $passedHall.Trim() }
@@ -277,6 +301,10 @@ function Clean-TableString {
         $formattedTable = "Table - $tVal"
     }
 
+    if ($zonePart) {
+        $zonePart = ($zonePart -replace '(?i)\bnon[\s\-_]*ac\b', 'Non AC' -replace '(?i)\bac\b', 'AC' -replace '\s+', ' ').Trim()
+    }
+
     if ($zonePart -and $formattedTable) {
         return "$zonePart / $formattedTable"
     }
@@ -286,29 +314,89 @@ function Clean-TableString {
     return $zonePart
 }
 
-# Fast printer detection using .NET (resolves in ~30ms instead of 7500ms WMI scan)
-$installedPrinters = [System.Drawing.Printing.PrinterSettings]::InstalledPrinters
-$defaultWindowsPrinter = $null
-try {
-    $defaultWindowsPrinter = (New-Object System.Drawing.Printing.PrinterSettings).PrinterName
-} catch { }
-if (-not $defaultWindowsPrinter -and $installedPrinters.Count -gt 0) {
-    $defaultWindowsPrinter = $installedPrinters[0]
+# Process-level caches (makes daemon printing sub-second by avoiding repeated WinSpool/GDI+/csc.exe overhead)
+$script:installedPrinters = @()
+$script:defaultWindowsPrinter = $null
+$script:loadedConfig = $null
+$script:printerCacheTime = [DateTime]::MinValue
+$script:resolvedPrinterCache = @{}
+$script:printerPaperWidthCache = @{}
+$script:fontCache = @{}
+$script:brush = [System.Drawing.Brushes]::Black
+
+$fmtTypoInit = [System.Drawing.StringFormat]::GenericTypographic
+$script:formatLeft = New-Object System.Drawing.StringFormat($fmtTypoInit)
+$script:formatLeft.Alignment = [System.Drawing.StringAlignment]::Near
+$script:formatLeft.LineAlignment = [System.Drawing.StringAlignment]::Near
+$script:formatLeft.FormatFlags = [System.Drawing.StringFormatFlags]((([int]$script:formatLeft.FormatFlags) -band (-bnot [int][System.Drawing.StringFormatFlags]::LineLimit)) -bor [int][System.Drawing.StringFormatFlags]::MeasureTrailingSpaces)
+
+$script:formatCenter = New-Object System.Drawing.StringFormat($script:formatLeft)
+$script:formatCenter.Alignment = [System.Drawing.StringAlignment]::Center
+
+$script:formatRight = New-Object System.Drawing.StringFormat($script:formatLeft)
+$script:formatRight.Alignment = [System.Drawing.StringAlignment]::Far
+
+function Refresh-PrinterCache {
+    param([switch]$Force)
+    $ageSec = ([DateTime]::UtcNow - $script:printerCacheTime).TotalSeconds
+    if (-not $Force -and $script:installedPrinters.Count -gt 0 -and $ageSec -lt 60) {
+        return
+    }
+    $script:installedPrinters = @([System.Drawing.Printing.PrinterSettings]::InstalledPrinters)
+    $script:defaultWindowsPrinter = $null
+    try {
+        $script:defaultWindowsPrinter = (New-Object System.Drawing.Printing.PrinterSettings).PrinterName
+    } catch { }
+    if (-not $script:defaultWindowsPrinter -and $script:installedPrinters.Count -gt 0) {
+        $script:defaultWindowsPrinter = $script:installedPrinters[0]
+    }
+    $script:loadedConfig = $null
+    $cfgPaths = @(
+        (Join-Path $PSScriptRoot "print-worker-config.json"),
+        "C:\Program Files\Printer Bridge\print-worker-config.json"
+    )
+    foreach ($cp in $cfgPaths) {
+        if (Test-Path $cp) {
+            try {
+                $script:loadedConfig = Get-Content $cp -Raw | ConvertFrom-Json
+                if ($script:loadedConfig) { break }
+            } catch { }
+        }
+    }
+    $script:resolvedPrinterCache.Clear()
+    $script:printerPaperWidthCache.Clear()
+    $script:printerCacheTime = [DateTime]::UtcNow
 }
 
-# Load config if available to map logical printer names to configured device names
-$loadedConfig = $null
-$cfgPaths = @(
-    (Join-Path $PSScriptRoot "print-worker-config.json"),
-    "C:\Program Files\Printer Bridge\print-worker-config.json"
-)
-foreach ($cp in $cfgPaths) {
-    if (Test-Path $cp) {
-        try {
-            $loadedConfig = Get-Content $cp -Raw | ConvertFrom-Json
-            if ($loadedConfig) { break }
-        } catch { }
+function Get-CachedFontSet {
+    param([string]$FamilyName = "Poppins")
+    $key = if ($FamilyName) { $FamilyName } else { "Poppins" }
+    if ($script:fontCache.ContainsKey($key)) {
+        return $script:fontCache[$key]
     }
+    $fs = @{
+        Header     = New-Object System.Drawing.Font($key, 12.0, [System.Drawing.FontStyle]::Bold)
+        Token      = New-Object System.Drawing.Font($key, 13.0, [System.Drawing.FontStyle]::Bold)
+        Label      = New-Object System.Drawing.Font($key, 10.5, [System.Drawing.FontStyle]::Bold)
+        LabelSmall = New-Object System.Drawing.Font($key, 10.0, [System.Drawing.FontStyle]::Bold)
+        Value      = New-Object System.Drawing.Font($key, 9.5, [System.Drawing.FontStyle]::Regular)
+        ValueSmall = New-Object System.Drawing.Font($key, 9.0, [System.Drawing.FontStyle]::Regular)
+        ValueBold  = New-Object System.Drawing.Font($key, 9.5, [System.Drawing.FontStyle]::Bold)
+        Handle     = New-Object System.Drawing.Font($key, 10.5, [System.Drawing.FontStyle]::Bold)
+        Item       = New-Object System.Drawing.Font($key, 9.5, [System.Drawing.FontStyle]::Regular)
+        KOTItem    = New-Object System.Drawing.Font($key, 10.0, [System.Drawing.FontStyle]::Regular)
+        KOTNote    = New-Object System.Drawing.Font($key, 10.0, [System.Drawing.FontStyle]::Bold)
+        Header11   = New-Object System.Drawing.Font($key, 11.0, [System.Drawing.FontStyle]::Bold)
+    }
+    $script:fontCache[$key] = $fs
+    return $fs
+}
+
+if (-not $Daemon) {
+    Refresh-PrinterCache -Force
+    $installedPrinters = $script:installedPrinters
+    $defaultWindowsPrinter = $script:defaultWindowsPrinter
+    $loadedConfig = $script:loadedConfig
 }
 
 function Find-MatchingPrinter {
@@ -399,58 +487,102 @@ function Find-MatchingPrinter {
     return $defaultWindowsPrinter
 }
 
-# Resolve target printer against Windows installed printers
-$resolvedPrinter = $null
-if ($PrinterName) {
-    $resolvedPrinter = Find-MatchingPrinter -target $PrinterName
-}
+function Invoke-ReceiptPrint {
+    param (
+        [string]$FilePath,
+        [string]$PrinterName = "",
+        [string]$FontFamily = "Poppins",
+        [float]$FontSize = 10.5,
+        [string]$RestaurantName = "",
+        [string]$InstagramHandle = "",
+        [string]$CustomerAddress = "",
+        [string]$BillSlogan = "",
+        [string]$LogoPath = "",
+        [bool]$AutoCut = $false,
+        [bool]$IsKOT = $false,
+        [switch]$SilentDaemon,
+        [switch]$Retried
+    )
 
-# If not resolved yet (e.g. POS sent "Kitchen Printer" which is a profile name, not Windows driver name)
-if (-not $resolvedPrinter -and $loadedConfig) {
-    if (($IsKOT -or $PrinterName -match '(?i)kitchen|kot') -and $loadedConfig.kot_printer_name) {
-        $resolvedPrinter = Find-MatchingPrinter -target $loadedConfig.kot_printer_name
-    } elseif ($PrinterName -match '(?i)bill|cash' -and $loadedConfig.bill_printer_name) {
-        $resolvedPrinter = Find-MatchingPrinter -target $loadedConfig.bill_printer_name
-    } elseif (-not $IsKOT -and $loadedConfig.bill_printer_name) {
-        $resolvedPrinter = Find-MatchingPrinter -target $loadedConfig.bill_printer_name
-    } elseif ($loadedConfig.printer_name) {
-        $resolvedPrinter = Find-MatchingPrinter -target $loadedConfig.printer_name
+    if (-not $FilePath -or -not (Test-Path $FilePath)) {
+        throw "Print file not found: $FilePath"
     }
-}
 
-# Fallback: Windows default printer
-if (-not $resolvedPrinter -and $defaultWindowsPrinter) {
-    $resolvedPrinter = Find-MatchingPrinter -target $defaultWindowsPrinter
-    if (-not $resolvedPrinter) { $resolvedPrinter = $defaultWindowsPrinter }
-}
+    if ($CustomerAddress -and ($CustomerAddress -match '^(?:https?:\/\/)?(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?$' -or $CustomerAddress -match '^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$')) {
+        $CustomerAddress = ""
+    }
 
-# Fallback: first available thermal/POS printer (excluding PDF, OneNote, XPS, Fax)
-if (-not $resolvedPrinter) {
-    foreach ($p in $installedPrinters) {
-        if (-not ($p -match '(?i)pdf|onenote|xps|fax|document writer|root print queue')) {
-            $resolvedPrinter = $p
-            break
+    Refresh-PrinterCache
+    $installedPrinters = $script:installedPrinters
+    $defaultWindowsPrinter = $script:defaultWindowsPrinter
+    $loadedConfig = $script:loadedConfig
+
+    $cacheKey = "$($PrinterName)|$($IsKOT)"
+    $resolvedPrinter = $null
+    if ($script:resolvedPrinterCache.ContainsKey($cacheKey)) {
+        $resolvedPrinter = $script:resolvedPrinterCache[$cacheKey]
+    } else {
+        # Resolve target printer against Windows installed printers
+        if ($PrinterName) {
+            $resolvedPrinter = Find-MatchingPrinter -target $PrinterName
+        }
+
+        # If not resolved yet (e.g. POS sent "Kitchen Printer" which is a profile name, not Windows driver name)
+        if (-not $resolvedPrinter -and $loadedConfig) {
+            if (($IsKOT -or $PrinterName -match '(?i)kitchen|kot') -and $loadedConfig.kot_printer_name) {
+                $resolvedPrinter = Find-MatchingPrinter -target $loadedConfig.kot_printer_name
+            } elseif ($PrinterName -match '(?i)bill|cash' -and $loadedConfig.bill_printer_name) {
+                $resolvedPrinter = Find-MatchingPrinter -target $loadedConfig.bill_printer_name
+            } elseif (-not $IsKOT -and $loadedConfig.bill_printer_name) {
+                $resolvedPrinter = Find-MatchingPrinter -target $loadedConfig.bill_printer_name
+            } elseif ($loadedConfig.printer_name) {
+                $resolvedPrinter = Find-MatchingPrinter -target $loadedConfig.printer_name
+            }
+        }
+
+        # Fallback: Windows default printer
+        if (-not $resolvedPrinter -and $defaultWindowsPrinter) {
+            $resolvedPrinter = Find-MatchingPrinter -target $defaultWindowsPrinter
+            if (-not $resolvedPrinter) { $resolvedPrinter = $defaultWindowsPrinter }
+        }
+
+        # Fallback: first available thermal/POS printer (excluding PDF, OneNote, XPS, Fax)
+        if (-not $resolvedPrinter) {
+            foreach ($p in $installedPrinters) {
+                if (-not ($p -match '(?i)pdf|onenote|xps|fax|document writer|root print queue')) {
+                    $resolvedPrinter = $p
+                    break
+                }
+            }
+        }
+
+        # Ultimate fallback: first installed printer
+        if (-not $resolvedPrinter -and $installedPrinters.Count -gt 0) {
+            $resolvedPrinter = $installedPrinters[0]
+        }
+
+        if ($resolvedPrinter) {
+            $script:resolvedPrinterCache[$cacheKey] = $resolvedPrinter
         }
     }
-}
 
-# Ultimate fallback: first installed printer
-if (-not $resolvedPrinter -and $installedPrinters.Count -gt 0) {
-    $resolvedPrinter = $installedPrinters[0]
-}
+    if (-not $resolvedPrinter) {
+        if ($SilentDaemon) {
+            throw "No valid printer found on this system"
+        }
+        Write-Error "No valid printer found on this system"
+        exit 1
+    }
 
-if (-not $resolvedPrinter) {
-    Write-Error "No valid printer found on this system"
-    exit 1
-}
+    if (-not $SilentDaemon -and $PrinterName -and $PrinterName -ne $resolvedPrinter) {
+        Write-Host "Routing requested printer '$PrinterName' to physical printer: '$resolvedPrinter'"
+    }
 
-if ($PrinterName -and $PrinterName -ne $resolvedPrinter) {
-    Write-Host "Routing requested printer '$PrinterName' to physical printer: '$resolvedPrinter'"
-}
+    $PrinterName = $resolvedPrinter
 
-$PrinterName = $resolvedPrinter
-
-Write-Host "Printing in $FontFamily to: $PrinterName"
+    if (-not $SilentDaemon) {
+        Write-Host "Printing in $FontFamily to: $PrinterName"
+    }
 
 # Read file and remove any control characters or ESC sequences
 $rawText = [System.IO.File]::ReadAllText($FilePath, [System.Text.Encoding]::UTF8)
@@ -573,37 +705,20 @@ if (-not $resolvedInstagramHandle) {
     }
 }
 
-# Dynamically resolve printer against installed Windows printers
-$installedPrinters = [System.Drawing.Printing.PrinterSettings]::InstalledPrinters
-$resolvedPrinter = $PrinterName
-
-if ($PrinterName) {
-    # 1. Exact match
-    $exact = @($installedPrinters | Where-Object { $_ -ieq $PrinterName })
-    if ($exact.Count -gt 0) {
-        $resolvedPrinter = $exact[0]
-    } else {
-        # 2. Normalized match (ignoring spaces, hyphens, and suffixes like -2, -1, (Copy 1))
-        $cleanReq = ($PrinterName -replace '[\s\-_]', '').ToLower()
-        $matched = @($installedPrinters | Where-Object {
-            $cleanInst = ($_ -replace '[\s\-_]', '').ToLower()
-            $cleanInst -eq $cleanReq -or $cleanInst.StartsWith($cleanReq) -or $cleanReq.StartsWith($cleanInst)
-        })
-        if ($matched.Count -gt 0) {
-            $resolvedPrinter = $matched[0]
+# Dynamic validation only when not already cached (avoids slow WinSpool IsValid query on every print)
+if (-not $script:resolvedPrinterCache.ContainsKey($cacheKey)) {
+    $testSettings = New-Object System.Drawing.Printing.PrinterSettings
+    if ($resolvedPrinter) { $testSettings.PrinterName = $resolvedPrinter }
+    if (-not $resolvedPrinter -or -not $testSettings.IsValid) {
+        $thermal = @($installedPrinters | Where-Object { $_ -match '(?i)(?:TP|POS|Thermal|Receipt|80|RP|Rugtek|Epson)' })
+        if ($thermal.Count -gt 0) {
+            $resolvedPrinter = $thermal[0]
+        } elseif ($installedPrinters.Count -gt 0) {
+            $resolvedPrinter = $installedPrinters[0]
         }
     }
-}
-
-# If still not resolved or invalid, fallback to any installed thermal/receipt printer or default
-$testSettings = New-Object System.Drawing.Printing.PrinterSettings
-if ($resolvedPrinter) { $testSettings.PrinterName = $resolvedPrinter }
-if (-not $resolvedPrinter -or -not $testSettings.IsValid) {
-    $thermal = @($installedPrinters | Where-Object { $_ -match '(?i)(?:TP|POS|Thermal|Receipt|80|RP|Rugtek|Epson)' })
-    if ($thermal.Count -gt 0) {
-        $resolvedPrinter = $thermal[0]
-    } elseif ($installedPrinters.Count -gt 0) {
-        $resolvedPrinter = $installedPrinters[0]
+    if ($resolvedPrinter) {
+        $script:resolvedPrinterCache[$cacheKey] = $resolvedPrinter
     }
 }
 
@@ -613,39 +728,55 @@ if ($resolvedPrinter) {
 }
 $printDoc.PrintController = New-Object System.Drawing.Printing.StandardPrintController # Suppress print status dialog
 
-# Fonts for distinct receipt sections
-$fontHeader     = New-Object System.Drawing.Font($FontFamily, 12.0, [System.Drawing.FontStyle]::Bold)    # Restaurant Name & Main Headers in Bold
-$fontToken      = New-Object System.Drawing.Font($FontFamily, 13.0, [System.Drawing.FontStyle]::Bold)    # Token in Bold
-$fontLabel      = New-Object System.Drawing.Font($FontFamily, 10.5, [System.Drawing.FontStyle]::Bold)    # Labels & Table Headers in BOLD (10.5)
-$fontLabelSmall = New-Object System.Drawing.Font($FontFamily, 10.0, [System.Drawing.FontStyle]::Bold)    # Small Labels, Table Headers, Grand Total (10.0 Bold)
-$fontValue      = New-Object System.Drawing.Font($FontFamily, 9.5, [System.Drawing.FontStyle]::Regular)  # Address, Metadata & Values in REGULAR (9.5)
-$fontValueSmall = New-Object System.Drawing.Font($FontFamily, 9.0, [System.Drawing.FontStyle]::Regular)  # Small Values & Summaries in REGULAR (9.0)
-$fontValueBold  = New-Object System.Drawing.Font($FontFamily, 9.5, [System.Drawing.FontStyle]::Bold)     # GSTIN, Lic No in BOLD (9.5)
-$fontHandle     = New-Object System.Drawing.Font($FontFamily, 10.5, [System.Drawing.FontStyle]::Bold)   # Instagram Handle (@id) in BOLD (10.5)
-$fontItem       = New-Object System.Drawing.Font($FontFamily, 9.5, [System.Drawing.FontStyle]::Regular)  # Item names & Table Values in REGULAR (9.5)
-$fontKOTItem    = New-Object System.Drawing.Font($FontFamily, 10.0, [System.Drawing.FontStyle]::Regular) # KOT Item names (10.0 Regular)
-$fontKOTNote    = New-Object System.Drawing.Font($FontFamily, 10.0, [System.Drawing.FontStyle]::Bold)    # KOT Item Notes in BOLD (10.0 Bold)
-$brush      = [System.Drawing.Brushes]::Black
+# Reuse cached GDI+ fonts, brush, and StringFormats (0ms allocation per print)
+$fontSet        = Get-CachedFontSet -FamilyName $FontFamily
+$fontHeader     = $fontSet.Header
+$fontToken      = $fontSet.Token
+$fontLabel      = $fontSet.Label
+$fontLabelSmall = $fontSet.LabelSmall
+$fontValue      = $fontSet.Value
+$fontValueSmall = $fontSet.ValueSmall
+$fontValueBold  = $fontSet.ValueBold
+$fontHandle     = $fontSet.Handle
+$fontItem       = $fontSet.Item
+$fontKOTItem    = $fontSet.KOTItem
+$fontKOTNote    = $fontSet.KOTNote
+$font11Cached   = $fontSet.Header11
+$brush          = $script:brush
 
 # Dynamic height calculation to prevent printer from ejecting empty blank page at bottom or cutting footer
 $lineCount = [Math]::Max(1, ($lines | Where-Object { $_.Trim().Length -gt 0 }).Count)
 $estimatedHeight = [int]($lineCount * 18 + 45)
 if ($estimatedHeight -lt 80) { $estimatedHeight = 80 }
 
-$printDoc.DefaultPageSettings.PaperSize = New-Object System.Drawing.Printing.PaperSize("CustomReceipt", 280, $estimatedHeight)
+# Preserve the thermal driver's full printable roll width (cached per printer to avoid driver IPC overhead per job)
+$targetPaperW = 284
+if ($resolvedPrinter -and $script:printerPaperWidthCache.ContainsKey($resolvedPrinter)) {
+    $targetPaperW = $script:printerPaperWidthCache[$resolvedPrinter]
+} else {
+    $driverPaperW = 0
+    try {
+        $rawPaperW = [int]$printDoc.DefaultPageSettings.PaperSize.Width
+        $rawPrintW = [int][Math]::Ceiling($printDoc.DefaultPageSettings.PrintableArea.Width)
+        if ($rawPaperW -gt 100 -and $rawPaperW -le 350) {
+            $driverPaperW = $rawPaperW
+            if ($rawPrintW -gt $driverPaperW -and $rawPrintW -le 350) {
+                $driverPaperW = $rawPrintW
+            }
+        }
+    } catch {}
+    $targetPaperW = if ($driverPaperW -gt 100) { $driverPaperW } else { 284 }
+    if ($resolvedPrinter) {
+        $script:printerPaperWidthCache[$resolvedPrinter] = $targetPaperW
+    }
+}
+
+$printDoc.DefaultPageSettings.PaperSize = New-Object System.Drawing.Printing.PaperSize("CustomReceipt", $targetPaperW, $estimatedHeight)
 $printDoc.DefaultPageSettings.Margins = New-Object System.Drawing.Printing.Margins(0, 0, 0, 0)
 
-$formatLeft = New-Object System.Drawing.StringFormat
-$formatLeft.Alignment = [System.Drawing.StringAlignment]::Near
-$formatLeft.LineAlignment = [System.Drawing.StringAlignment]::Near
-
-$formatCenter = New-Object System.Drawing.StringFormat
-$formatCenter.Alignment = [System.Drawing.StringAlignment]::Center
-$formatCenter.LineAlignment = [System.Drawing.StringAlignment]::Near
-
-$formatRight = New-Object System.Drawing.StringFormat
-$formatRight.Alignment = [System.Drawing.StringAlignment]::Far
-$formatRight.LineAlignment = [System.Drawing.StringAlignment]::Near
+$formatLeft   = $script:formatLeft
+$formatCenter = $script:formatCenter
+$formatRight  = $script:formatRight
 
 $printDoc.add_PrintPage({
     param($sender, $e)
@@ -656,24 +787,36 @@ $printDoc.add_PrintPage({
     
     $y = 4
     
-    # Calculate printable paper width
-    $paperWidth = $e.Graphics.VisibleClipBounds.Width
-    if ($paperWidth -le 0 -or $paperWidth -gt 500) {
-        $paperWidth = 280
+    # Calculate maximum usable printable width without shrinking driver bounds
+    $clipW = $e.Graphics.VisibleClipBounds.Width
+    $printAreaW = $e.PageSettings.PrintableArea.Width
+    if ($clipW -gt 0 -and $clipW -le 350 -and $printAreaW -gt 0 -and $printAreaW -le 350) {
+        $paperWidth = [Math]::Min($clipW, $printAreaW)
+    } elseif ($clipW -gt 0 -and $clipW -le 350) {
+        $paperWidth = $clipW
+    } elseif ($printAreaW -gt 0 -and $printAreaW -le 350) {
+        $paperWidth = $printAreaW
+    } else {
+        $paperWidth = $targetPaperW
     }
-    $margin = 4
-    $rightMargin = 16
+    $margin = 0
+    $rightMargin = 1
     $contentWidth = $paperWidth - ($margin + $rightMargin)
 
-    # Column widths for item table - shifted left to prevent right-side clipping
-    $colQtyWidth = 32
-    $colPriceWidth = 54
-    $colAmountWidth = 62
-    $colItemWidth = $contentWidth - ($colQtyWidth + $colPriceWidth + $colAmountWidth)
-    if ($colItemWidth -lt 60) { $colItemWidth = 60 }
-
-    # Widths for summary rows (labels on left, amounts on right)
-    $summaryAmountWidth = 98
+    # Column widths for item table & summary rows utilizing full printable width (responsive for 58mm & 80mm)
+    if ($contentWidth -lt 235) {
+        $colQtyWidth = [Math]::Max(22, [int][Math]::Round($contentWidth * 0.12))
+        $colPriceWidth = [Math]::Max(38, [int][Math]::Round($contentWidth * 0.20))
+        $colAmountWidth = [Math]::Max(44, [int][Math]::Round($contentWidth * 0.23))
+        $colItemWidth = [Math]::Max(60, $contentWidth - ($colQtyWidth + $colPriceWidth + $colAmountWidth))
+        $summaryAmountWidth = [Math]::Max(68, [int][Math]::Round($contentWidth * 0.36))
+    } else {
+        $colQtyWidth = 24
+        $colPriceWidth = 48
+        $colAmountWidth = 56
+        $colItemWidth = [Math]::Max(60, $contentWidth - ($colQtyWidth + $colPriceWidth + $colAmountWidth))
+        $summaryAmountWidth = 98
+    }
     $summaryLabelWidth = $contentWidth - $summaryAmountWidth
 
     $seenRestaurantName = $false
@@ -687,26 +830,37 @@ $printDoc.add_PrintPage({
     $fullTableDisplay = ""
     $scanZone = ""
     $scanTable = ""
-    foreach ($scanL in $lines) {
-        $st = $scanL.Trim()
-        if ($st -match '(?i)^(?:Zone\/Table|Table\s*&\s*Zone|Zone\s*&\s*Table)\s*[:.\-]?\s*(.*)$') {
-            $parsed = Clean-TableString $matches[1].Trim()
-            if ($parsed -match '^(.*?)\s*\/\s*(Table\s*-\s*.*)$') {
-                if (-not $scanZone -or $matches[1].Trim().Length -gt $scanZone.Length) { $scanZone = $matches[1].Trim() }
-                if (-not $scanTable) { $scanTable = $matches[2].Trim() }
-            } elseif (-not $scanTable) {
-                $scanTable = $parsed
+    for ($si = 0; $si -lt $lines.Count; $si++) {
+        $st = $lines[$si].Trim()
+        if ($st -match '(?i)^(?:Zone\/Table|Table\s*&\s*Zone|Zone\s*&\s*Table|Zone|Hall|Area|Section|Table|Tab|Table\s*No\.?)\s*[:.\-]\s*(.*)$') {
+            $rawVal = $matches[1].Trim()
+            if ($si + 1 -lt $lines.Count) {
+                $nxt = $lines[$si + 1].Trim()
+                if ($nxt -and ($nxt -notmatch ':') -and ($nxt -notmatch '^\d+\s*[xX]\s+') -and ($nxt -match '(?i)^(?:Table|Tab|able|ble|le|e|[-#\/])?\s*[-#:]?\s*\d+[A-Za-z]?$')) {
+                    $joinSep = if (($rawVal -match '[A-Za-z]$') -and ($nxt -cmatch '^[a-z]')) { "" } else { " " }
+                    $rawVal = ($rawVal + $joinSep + $nxt).Trim()
+                    $si++
+                }
             }
-        } elseif ($st -match '(?i)^(?:Zone|Hall|Area|Section)\s*[:.\-]?\s*(.*)$') {
-            $z = Clean-TableString $matches[1].Trim()
-            if (-not $scanZone -or $z.Length -gt $scanZone.Length) { $scanZone = $z }
-        } elseif ($st -match '(?i)^(?:Table|Tab|Table\s*No\.?)\s*[:.\-]?\s*(.*)$') {
-            $parsed = Clean-TableString $matches[1].Trim()
+            if ($st -match '(?i)^(?:Zone|Hall|Area|Section)\s*[:.\-]') {
+                $z = Clean-TableString $rawVal
+                if ($z -and (-not $scanZone -or $z.Length -gt $scanZone.Length)) { $scanZone = $z }
+            } else {
+                $parsed = Clean-TableString $rawVal
+                if ($parsed -match '^(.*?)\s*\/\s*(Table\s*-\s*.*)$') {
+                    if (-not $scanZone -or $matches[1].Trim().Length -gt $scanZone.Length) { $scanZone = $matches[1].Trim() }
+                    if (-not $scanTable) { $scanTable = $matches[2].Trim() }
+                } elseif ($parsed -match '\d') {
+                    if (-not $scanTable) { $scanTable = $parsed }
+                } elseif ($parsed) {
+                    if (-not $scanZone -or $parsed.Length -gt $scanZone.Length) { $scanZone = $parsed }
+                }
+            }
+        } elseif (($st -notmatch ':') -and ($st -notmatch '^\d+\s*[xX]\s+') -and ($st -match '(?i)^(?:Non[\s\-_]*AC|AC|Main\s*Hall|Hall|Outdoor|Garden(?:\s*Area)?|Compound(?:\s*Area)?|VIP|Terrace|Roof)\s*[\/\-]\s*(?:Table\s*[-#:]?\s*)?\d+[A-Za-z]?$')) {
+            $parsed = Clean-TableString $st
             if ($parsed -match '^(.*?)\s*\/\s*(Table\s*-\s*.*)$') {
                 if (-not $scanZone -or $matches[1].Trim().Length -gt $scanZone.Length) { $scanZone = $matches[1].Trim() }
                 if (-not $scanTable) { $scanTable = $matches[2].Trim() }
-            } else {
-                if (-not $scanTable -and $parsed) { $scanTable = $parsed }
             }
         }
     }
@@ -803,7 +957,7 @@ $printDoc.add_PrintPage({
             
             # Line 2: Restaurant Name
             if ($resolvedRestaurantName) {
-                $measuredResSize = $e.Graphics.MeasureString($resolvedRestaurantName, $fontLabel, [int]$contentWidth)
+                $measuredResSize = $e.Graphics.MeasureString($resolvedRestaurantName, $fontLabel, [int]$contentWidth, $formatCenter)
                 $lineHeight2 = [Math]::Max($fontLabel.GetHeight($e.Graphics) + 2, $measuredResSize.Height)
                 $rect2 = New-Object System.Drawing.RectangleF([float]$margin, [float]$y, [float]$contentWidth, [float]$lineHeight2)
                 $e.Graphics.DrawString($resolvedRestaurantName, $fontLabel, $brush, $rect2, $formatCenter)
@@ -867,17 +1021,17 @@ $printDoc.add_PrintPage({
             }
 
             if ($valuePart) {
-                $labelSize = $e.Graphics.MeasureString($labelPart, $fontValueBold)
-                $valueSize = $e.Graphics.MeasureString($valuePart, $fontValue)
-                $totalWidth = $labelSize.Width + $valueSize.Width - 4
+                $labelSize = $e.Graphics.MeasureString($labelPart, $fontValueBold, [int]1000, $formatLeft)
+                $valueSize = $e.Graphics.MeasureString($valuePart, $fontValue, [int]1000, $formatLeft)
+                $totalWidth = $labelSize.Width + $valueSize.Width
                 
                 $startX = $margin + ($contentWidth - $totalWidth) / 2
                 $lineHeight = [Math]::Max($labelSize.Height, $valueSize.Height) + 2
                 
-                $e.Graphics.DrawString($labelPart, $fontValueBold, $brush, [float]$startX, [float]$y)
+                $e.Graphics.DrawString($labelPart, $fontValueBold, $brush, [float]$startX, [float]$y, $formatLeft)
                 
-                $valX = $startX + $labelSize.Width - 2
-                $e.Graphics.DrawString($valuePart, $fontValue, $brush, [float]$valX, [float]$y)
+                $valX = $startX + $labelSize.Width
+                $e.Graphics.DrawString($valuePart, $fontValue, $brush, [float]$valX, [float]$y, $formatLeft)
                 
                 $y += $lineHeight
             } else {
@@ -898,13 +1052,24 @@ $printDoc.add_PrintPage({
             continue
         }
 
-        # 6. Restaurant Address lines (Center-aligned, Regular weight - NOT BOLD - top header only)
+        # 6. Restaurant Address lines (Center-aligned, Regular weight - merge pre-wrapped lines to use full printable width)
         if (-not $isDeliveryKOT -and $separatorCount -eq 0 -and ($trimmed -match '^(Address|Addr|Add|Location)\s*[:\-]?\s*(.*)$' -or ($seenRestaurantName -and -not ($trimmed -match '^(TAX|RETAIL|CASH|KOT|BILL|ORDER|Token|Date|Bill|Zone|Item|Name:|Customer|Cashier|Table|Server|Waiter|Time|Type)\b') -and -not ($trimmed -match '^(GSTIN|GST|Lic|FSSAI)\b')))) {
             $addrText = $trimmed
             if ($trimmed -match '^(Address|Addr|Add|Location)\s*[:\-]\s*(.+)$') {
                 $addrText = $matches[2].Trim()
             }
-            $measured = $e.Graphics.MeasureString($addrText, $fontValue, [int]$contentWidth)
+            while ($i + 1 -lt $lines.Count) {
+                $nextAddr = $lines[$i + 1].Trim()
+                if (-not $nextAddr -or ($nextAddr -match '^[-=_*\u2500-\u257F\u2014\u2013]{3,}$') -or ($nextAddr -match '^(GSTIN|GST|GSTIN\/UIN|Lic\s*No\.?|Licence\s*No\.?|License\s*No\.?|FSSAI|Ph|Phone|Tel|Telephone|Mob|Mobile|Contact|Call|Ph\.|Follow\s*us\s*on\s*Instagram|Instagram\s*:|@|TAX|RETAIL|CASH|KOT|BILL|ORDER|Token|Date|Bill|Zone|Item|Name:|Customer|Cashier|Table|Server|Waiter|Time|Type)\b')) {
+                    break
+                }
+                if ($nextAddr -match '^(Address|Addr|Add|Location)\s*[:\-]\s*(.+)$') {
+                    $nextAddr = $matches[2].Trim()
+                }
+                $addrText = ($addrText.TrimEnd() + " " + $nextAddr.TrimStart()).Trim()
+                $i++
+            }
+            $measured = $e.Graphics.MeasureString($addrText, $fontValue, [int]$contentWidth, $formatCenter)
             $lineHeight = [Math]::Max($fontValue.GetHeight($e.Graphics) + 2, $measured.Height)
             $rect = New-Object System.Drawing.RectangleF([float]$margin, [float]$y, [float]$contentWidth, [float]$lineHeight)
             $e.Graphics.DrawString($addrText, $fontValue, $brush, $rect, $formatCenter)
@@ -957,10 +1122,9 @@ $printDoc.add_PrintPage({
             $resFont = $fontHeader
             $size12 = $e.Graphics.MeasureString($resNameToPrint, $fontHeader, [int]$contentWidth, $formatCenter)
             if ($size12.Height -gt ($fontHeader.GetHeight($e.Graphics) + 6)) {
-                $font11 = New-Object System.Drawing.Font($FontFamily, 11.0, [System.Drawing.FontStyle]::Bold)
-                $size11 = $e.Graphics.MeasureString($resNameToPrint, $font11)
+                $size11 = $e.Graphics.MeasureString($resNameToPrint, $font11Cached, [int]1000, $formatLeft)
                 if ($size11.Width -le $contentWidth) {
-                    $resFont = $font11
+                    $resFont = $font11Cached
                 }
             }
 
@@ -1024,9 +1188,15 @@ $printDoc.add_PrintPage({
             
             $custAddress = ($custAddressParts -join ' ').Trim()
             
-            $leftColWidth = 118
-            $rightColX = $margin + 124
-            $rightColWidth = $contentWidth - 124
+            if ($contentWidth -lt 235) {
+                $leftColWidth = [int][Math]::Round($contentWidth * 0.45)
+                $rightColX = $margin + $leftColWidth + 6
+                $rightColWidth = [Math]::Max(50, $contentWidth - ($leftColWidth + 6))
+            } else {
+                $leftColWidth = 118
+                $rightColX = $margin + 124
+                $rightColWidth = $contentWidth - 124
+            }
             
             $startY = $y
             $leftY = $startY
@@ -1053,21 +1223,21 @@ $printDoc.add_PrintPage({
                         }
                     }
                     $lineH = $fontLabelSmall.GetHeight($e.Graphics) + 2
-                    $labelSize = $e.Graphics.MeasureString($metaLabel, $fontLabelSmall)
+                    $labelSize = $e.Graphics.MeasureString($metaLabel, $fontLabelSmall, [int]1000, $formatLeft)
                     
-                    $e.Graphics.DrawString($metaLabel, $fontLabelSmall, $brush, [float]$margin, [float]$leftY)
+                    $e.Graphics.DrawString($metaLabel, $fontLabelSmall, $brush, [float]$margin, [float]$leftY, $formatLeft)
                     
-                    $valX = $margin + $labelSize.Width - 2
+                    $valX = $margin + $labelSize.Width
                     $isTableField = ($metaLabel -match '(?i)^Table:')
-                    $valW = if ($isTableField) { [Math]::Max(50, [int]($contentWidth - ($labelSize.Width - 2))) } else { [Math]::Max(10, $leftColWidth - $labelSize.Width) }
-                    $valMeasure = $e.Graphics.MeasureString($metaVal, $fontValueSmall, [int]$valW)
+                    $valW = if ($isTableField) { [Math]::Max(50, [int]($contentWidth - $labelSize.Width)) } else { [Math]::Max(10, $leftColWidth - $labelSize.Width) }
+                    $valMeasure = $e.Graphics.MeasureString($metaVal, $fontValueSmall, [int]$valW, $formatLeft)
                     $rowH = [Math]::Max($lineH, [int][Math]::Ceiling($valMeasure.Height))
                     $rectVal = New-Object System.Drawing.RectangleF([float]$valX, [float]$leftY, [float]$valW, [float]$rowH)
                     $e.Graphics.DrawString($metaVal, $fontValueSmall, $brush, $rectVal, $formatLeft)
                     $leftY += $rowH
                 } else {
                     $lineH = $fontValueSmall.GetHeight($e.Graphics) + 2
-                    $lineMeasure = $e.Graphics.MeasureString($lLine, $fontValueSmall, [int]$leftColWidth)
+                    $lineMeasure = $e.Graphics.MeasureString($lLine, $fontValueSmall, [int]$leftColWidth, $formatLeft)
                     $rowH = [Math]::Max($lineH, [int][Math]::Ceiling($lineMeasure.Height))
                     $rectLine = New-Object System.Drawing.RectangleF([float]$margin, [float]$leftY, [float]$leftColWidth, [float]$rowH)
                     $e.Graphics.DrawString($lLine, $fontValueSmall, $brush, $rectLine, $formatLeft)
@@ -1078,27 +1248,27 @@ $printDoc.add_PrintPage({
             # 2. Render Right Column (Customer Details: Ph & Address)
             if ($custPhone) {
                 $phLabel = "Ph: "
-                $phLabelSize = $e.Graphics.MeasureString($phLabel, $fontLabelSmall)
+                $phLabelSize = $e.Graphics.MeasureString($phLabel, $fontLabelSmall, [int]1000, $formatLeft)
                 $lineH = $fontLabelSmall.GetHeight($e.Graphics) + 2
                 
-                $e.Graphics.DrawString($phLabel, $fontLabelSmall, $brush, [float]$rightColX, [float]$rightY)
+                $e.Graphics.DrawString($phLabel, $fontLabelSmall, $brush, [float]$rightColX, [float]$rightY, $formatLeft)
                 
-                $phValX = $rightColX + $phLabelSize.Width - 2
-                $e.Graphics.DrawString($custPhone, $fontValueSmall, $brush, [float]$phValX, [float]$rightY)
+                $phValX = $rightColX + $phLabelSize.Width
+                $e.Graphics.DrawString($custPhone, $fontValueSmall, $brush, [float]$phValX, [float]$rightY, $formatLeft)
                 $rightY += $lineH
             }
             
             if ($custAddress) {
                 $addrLabel = "Address: "
-                $addrLabelSize = $e.Graphics.MeasureString($addrLabel, $fontLabelSmall)
+                $addrLabelSize = $e.Graphics.MeasureString($addrLabel, $fontLabelSmall, [int]1000, $formatLeft)
                 $lineH = $fontLabelSmall.GetHeight($e.Graphics) + 2
                 
                 # Draw "Address: " in bold
-                $e.Graphics.DrawString($addrLabel, $fontLabelSmall, $brush, [float]$rightColX, [float]$rightY)
+                $e.Graphics.DrawString($addrLabel, $fontLabelSmall, $brush, [float]$rightColX, [float]$rightY, $formatLeft)
                 
                 # Word-wrap address text neatly across right column
-                $addrValX = $rightColX + $addrLabelSize.Width - 2
-                $availFirstLineW = $rightColWidth - ($addrLabelSize.Width - 2)
+                $addrValX = $rightColX + $addrLabelSize.Width
+                $availFirstLineW = $rightColWidth - $addrLabelSize.Width
                 $words = $custAddress -split '\s+'
                 $curLineWords = New-Object System.Collections.ArrayList
                 $isFirstLine = $true
@@ -1110,7 +1280,7 @@ $printDoc.add_PrintPage({
                     [void]$testList.Add($w)
                     $testText = $testList -join ' '
                     $targetW = if ($isFirstLine) { $availFirstLineW } else { $rightColWidth }
-                    $measuredW = $e.Graphics.MeasureString($testText, $fontValueSmall).Width
+                    $measuredW = $e.Graphics.MeasureString($testText, $fontValueSmall, [int]1000, $formatLeft).Width
                     
                     if ($measuredW -le $targetW -or $curLineWords.Count -eq 0) {
                         [void]$curLineWords.Add($w)
@@ -1165,12 +1335,12 @@ $printDoc.add_PrintPage({
         if (-not $seenGrandTotal -and ($trimmed -match '^(?:Ph|Phone|Mob|Mobile|Contact|Tel)\s*[:.\-]?\s*(\+?[\d\s\-]+)$')) {
             $custPhone = $matches[1].Trim()
             $phLabel = "Ph: "
-            $phLabelSize = $e.Graphics.MeasureString($phLabel, $fontLabelSmall)
+            $phLabelSize = $e.Graphics.MeasureString($phLabel, $fontLabelSmall, [int]1000, $formatLeft)
             $lineH = $fontLabelSmall.GetHeight($e.Graphics) + 2
             
-            $e.Graphics.DrawString($phLabel, $fontLabelSmall, $brush, [float]$margin, [float]$y)
-            $valX = $margin + $phLabelSize.Width - 2
-            $e.Graphics.DrawString($custPhone, $fontValueSmall, $brush, [float]$valX, [float]$y)
+            $e.Graphics.DrawString($phLabel, $fontLabelSmall, $brush, [float]$margin, [float]$y, $formatLeft)
+            $valX = $margin + $phLabelSize.Width
+            $e.Graphics.DrawString($custPhone, $fontValueSmall, $brush, [float]$valX, [float]$y, $formatLeft)
             $y += $lineH
             continue
         }
@@ -1201,15 +1371,15 @@ $printDoc.add_PrintPage({
             }
             
             $addrLabel = "Address: "
-            $addrLabelSize = $e.Graphics.MeasureString($addrLabel, $fontLabelSmall)
+            $addrLabelSize = $e.Graphics.MeasureString($addrLabel, $fontLabelSmall, [int]1000, $formatLeft)
             $lineH = $fontLabelSmall.GetHeight($e.Graphics) + 2
             
             # Draw "Address: " bold on left
-            $e.Graphics.DrawString($addrLabel, $fontLabelSmall, $brush, [float]$margin, [float]$y)
+            $e.Graphics.DrawString($addrLabel, $fontLabelSmall, $brush, [float]$margin, [float]$y, $formatLeft)
             
             # Position value after label with proper spacing
-            $addrValX = $margin + $addrLabelSize.Width - 2
-            $availW = $contentWidth - ($addrLabelSize.Width - 2)
+            $addrValX = $margin + $addrLabelSize.Width
+            $availW = $contentWidth - $addrLabelSize.Width
             
             $words = $addrVal -split '\s+'
             $curWords = New-Object System.Collections.ArrayList
@@ -1220,13 +1390,13 @@ $printDoc.add_PrintPage({
                 $testList.AddRange($curWords)
                 [void]$testList.Add($w)
                 $testText = $testList -join ' '
-                $measW = $e.Graphics.MeasureString($testText, $fontValueSmall).Width
+                $measW = $e.Graphics.MeasureString($testText, $fontValueSmall, [int]1000, $formatLeft).Width
                 
                 if ($measW -le $availW -or $curWords.Count -eq 0) {
                     [void]$curWords.Add($w)
                 } else {
                     $drawText = $curWords -join ' '
-                    $e.Graphics.DrawString($drawText, $fontValueSmall, $brush, [float]$addrValX, [float]$y)
+                    $e.Graphics.DrawString($drawText, $fontValueSmall, $brush, [float]$addrValX, [float]$y, $formatLeft)
                     $y += $lineH
                     $curWords.Clear()
                     [void]$curWords.Add($w)
@@ -1234,7 +1404,7 @@ $printDoc.add_PrintPage({
             }
             if ($curWords.Count -gt 0) {
                 $drawText = $curWords -join ' '
-                $e.Graphics.DrawString($drawText, $fontValueSmall, $brush, [float]$addrValX, [float]$y)
+                $e.Graphics.DrawString($drawText, $fontValueSmall, $brush, [float]$addrValX, [float]$y, $formatLeft)
                 $y += $lineH
             }
             continue
@@ -1289,9 +1459,19 @@ $printDoc.add_PrintPage({
             $qty = $matches[2].Trim()
             $price = $matches[3].Trim()
             $amount = $matches[4].Trim()
+
+            # Merge any pre-wrapped item continuation lines so item names fill full pixel column width
+            while ($i + 1 -lt $lines.Count) {
+                $nextItemCont = $lines[$i + 1].Trim()
+                if (-not $nextItemCont -or ($nextItemCont -match ':') -or ($nextItemCont -match '^[-=_*\u2500-\u257F\u2014\u2013]{3,}$') -or ($nextItemCont -match '^(.+?)\s+(\d+)\s+([\d.,]+)\s+([\d.,]+)$') -or ($nextItemCont -match '^\d+\s*[xX]\s+') -or ($nextItemCont -match '(?i)^(?:Tot|Total|Sub|Discount|Loyalty|Service|CGST|SGST|IGST|GST|Round|Grand|Final|Tax|Delivery|Packaging|Container|Tip|Thank)')) {
+                    break
+                }
+                $itemName = ($itemName + " " + $nextItemCont).Trim()
+                $i++
+            }
             
             $lineHeight = $fontItem.GetHeight($e.Graphics) + 2
-            $itemMeasured = $e.Graphics.MeasureString($itemName, $fontItem, [int]$colItemWidth)
+            $itemMeasured = $e.Graphics.MeasureString($itemName, $fontItem, [int]$colItemWidth, $formatLeft)
             $rowHeight = [Math]::Max($lineHeight, $itemMeasured.Height)
             
             # Item Name (left-aligned)
@@ -1353,10 +1533,10 @@ $printDoc.add_PrintPage({
             $qtyVal = ($qtyPart -split ':\s*')[-1].Trim()
             $qtyLabel = "Total Qty: "
             $lineHeight = $fontLabelSmall.GetHeight($e.Graphics) + 2
-            $labelSize = $e.Graphics.MeasureString($qtyLabel, $fontLabelSmall)
-            $e.Graphics.DrawString($qtyLabel, $fontLabelSmall, $brush, [float]$margin, [float]$y)
-            $valX = $margin + $labelSize.Width - 2
-            $e.Graphics.DrawString($qtyVal, $fontValueSmall, $brush, [float]$valX, [float]$y)
+            $labelSize = $e.Graphics.MeasureString($qtyLabel, $fontLabelSmall, [int]1000, $formatLeft)
+            $e.Graphics.DrawString($qtyLabel, $fontLabelSmall, $brush, [float]$margin, [float]$y, $formatLeft)
+            $valX = $margin + $labelSize.Width
+            $e.Graphics.DrawString($qtyVal, $fontValueSmall, $brush, [float]$valX, [float]$y, $formatLeft)
             $y += $lineHeight
             
             # Line 2: Sub Total (on next line, full label left-aligned, amount right-aligned)
@@ -1376,10 +1556,10 @@ $printDoc.add_PrintPage({
             $qtyVal = $matches[2].Trim()
             $qtyLabel = "Total Qty: "
             $lineHeight = $fontLabelSmall.GetHeight($e.Graphics) + 2
-            $labelSize = $e.Graphics.MeasureString($qtyLabel, $fontLabelSmall)
-            $e.Graphics.DrawString($qtyLabel, $fontLabelSmall, $brush, [float]$margin, [float]$y)
-            $valX = $margin + $labelSize.Width - 2
-            $e.Graphics.DrawString($qtyVal, $fontValueSmall, $brush, [float]$valX, [float]$y)
+            $labelSize = $e.Graphics.MeasureString($qtyLabel, $fontLabelSmall, [int]1000, $formatLeft)
+            $e.Graphics.DrawString($qtyLabel, $fontLabelSmall, $brush, [float]$margin, [float]$y, $formatLeft)
+            $valX = $margin + $labelSize.Width
+            $e.Graphics.DrawString($qtyVal, $fontValueSmall, $brush, [float]$valX, [float]$y, $formatLeft)
             $y += $lineHeight
             continue
         }
@@ -1671,7 +1851,7 @@ $printDoc.add_PrintPage({
         # 9.1 Item wrap line (e.g. "Burger")
         if ($seenItemTable -and -not ($trimmed -match ':') -and -not ($trimmed -match '^[-=_*\u2500-\u257F\u2014\u2013]{3,}$') -and -not ($trimmed -match '(?i)^(Tot|Total|Sub|Discount|CGST|SGST|IGST|GST|Round|Grand|Final|Tax|Service|Delivery|Packaging|Container|Tip|Thank)')) {
             $lineHeight = $fontItem.GetHeight($e.Graphics) + 2
-            $itemMeasured = $e.Graphics.MeasureString($trimmed, $fontItem, [int]$colItemWidth)
+            $itemMeasured = $e.Graphics.MeasureString($trimmed, $fontItem, [int]$colItemWidth, $formatLeft)
             $rowHeight = [Math]::Max($lineHeight, $itemMeasured.Height)
             $rectItem = New-Object System.Drawing.RectangleF([float]$margin, [float]$y, [float]$colItemWidth, [float]$rowHeight)
             $e.Graphics.DrawString($trimmed, $fontItem, $brush, $rectItem, $formatLeft)
@@ -1701,7 +1881,7 @@ $printDoc.add_PrintPage({
 
             $indentX = 16
             $availW = $contentWidth - $indentX
-            $noteMeasured = $e.Graphics.MeasureString($noteText, $fontKOTNote, [int]$availW)
+            $noteMeasured = $e.Graphics.MeasureString($noteText, $fontKOTNote, [int]$availW, $formatLeft)
             $rowHeight = [Math]::Max($fontKOTNote.GetHeight($e.Graphics) + 2, $noteMeasured.Height)
             $rect = New-Object System.Drawing.RectangleF([float]($margin + $indentX), [float]$y, [float]$availW, [float]$rowHeight)
             $e.Graphics.DrawString($noteText, $fontKOTNote, $brush, $rect, $formatLeft)
@@ -1720,7 +1900,7 @@ $printDoc.add_PrintPage({
             $subText = $trimmed -replace '^[-*\u2022\u2022]\s*', ''
             $indentX = 16
             $availW = $contentWidth - $indentX
-            $subMeasured = $e.Graphics.MeasureString($subText, $fontKOTItem, [int]$availW)
+            $subMeasured = $e.Graphics.MeasureString($subText, $fontKOTItem, [int]$availW, $formatLeft)
             $rowHeight = [Math]::Max($fontKOTItem.GetHeight($e.Graphics) + 2, $subMeasured.Height)
             $rect = New-Object System.Drawing.RectangleF([float]($margin + $indentX), [float]$y, [float]$availW, [float]$rowHeight)
             $e.Graphics.DrawString($subText, $fontKOTItem, $brush, $rect, $formatLeft)
@@ -1731,7 +1911,7 @@ $printDoc.add_PrintPage({
         # 12.3 Main KOT Items (e.g. "1x Combo123", "2x Butter Paneer Masala", "1x Bhel")
         if ($isKOT -and $trimmed -match '^\d+\s*[xX]\s+') {
             $lineHeight = $fontKOTItem.GetHeight($e.Graphics) + 2
-            $itemMeasured = $e.Graphics.MeasureString($trimmed, $fontKOTItem, [int]$contentWidth)
+            $itemMeasured = $e.Graphics.MeasureString($trimmed, $fontKOTItem, [int]$contentWidth, $formatLeft)
             $rowHeight = [Math]::Max($lineHeight, $itemMeasured.Height)
             $rect = New-Object System.Drawing.RectangleF([float]$margin, [float]$y, [float]$contentWidth, [float]$rowHeight)
             $e.Graphics.DrawString($trimmed, $fontKOTItem, $brush, $rect, $formatLeft)
@@ -1763,11 +1943,11 @@ $printDoc.add_PrintPage({
                             $label = "Order Type: "
                             $val = $cleanTbl
                             $lineHeight = $fontLabelSmall.GetHeight($e.Graphics) + 2
-                            $labelSize = $e.Graphics.MeasureString($label, $fontLabelSmall)
-                            $e.Graphics.DrawString($label, $fontLabelSmall, $brush, [float]$margin, [float]$y)
-                            $valX = $margin + $labelSize.Width - 2
-                            $availValWidth = [Math]::Max(50, [int]($contentWidth - ($labelSize.Width - 2)))
-                            $vMeasure = $e.Graphics.MeasureString($val, $fontValueSmall, $availValWidth)
+                            $labelSize = $e.Graphics.MeasureString($label, $fontLabelSmall, [int]1000, $formatLeft)
+                            $e.Graphics.DrawString($label, $fontLabelSmall, $brush, [float]$margin, [float]$y, $formatLeft)
+                            $valX = $margin + $labelSize.Width
+                            $availValWidth = [Math]::Max(50, [int]($contentWidth - $labelSize.Width))
+                            $vMeasure = $e.Graphics.MeasureString($val, $fontValueSmall, [int]$availValWidth, $formatLeft)
                             $rowHeight = [Math]::Max($lineHeight, $vMeasure.Height)
                             $valRect = New-Object System.Drawing.RectangleF([float]$valX, [float]$y, [float]$availValWidth, [float]$rowHeight)
                             $e.Graphics.DrawString($val, $fontValueSmall, $brush, $valRect, $formatLeft)
@@ -1792,15 +1972,15 @@ $printDoc.add_PrintPage({
             }
             
             $lineHeight = $fontLabelSmall.GetHeight($e.Graphics) + 2
-            $labelSize = $e.Graphics.MeasureString($label, $fontLabelSmall)
+            $labelSize = $e.Graphics.MeasureString($label, $fontLabelSmall, [int]1000, $formatLeft)
             
             # Draw Bold Label
-            $e.Graphics.DrawString($label, $fontLabelSmall, $brush, [float]$margin, [float]$y)
+            $e.Graphics.DrawString($label, $fontLabelSmall, $brush, [float]$margin, [float]$y, $formatLeft)
             
             # Draw Regular Value with proper alignment and wrapping
-            $valX = $margin + $labelSize.Width - 2
-            $availValWidth = [Math]::Max(50, [int]($contentWidth - ($labelSize.Width - 2)))
-            $vMeasure = $e.Graphics.MeasureString($val, $fontValueSmall, $availValWidth)
+            $valX = $margin + $labelSize.Width
+            $availValWidth = [Math]::Max(50, [int]($contentWidth - $labelSize.Width))
+            $vMeasure = $e.Graphics.MeasureString($val, $fontValueSmall, [int]$availValWidth, $formatLeft)
             $rowHeight = [Math]::Max($lineHeight, $vMeasure.Height)
             $valRect = New-Object System.Drawing.RectangleF([float]$valX, [float]$y, [float]$availValWidth, [float]$rowHeight)
             $e.Graphics.DrawString($val, $fontValueSmall, $brush, $valRect, $formatLeft)
@@ -1819,28 +1999,109 @@ $printDoc.add_PrintPage({
     $e.HasMorePages = $false
 })
 
-try {
-    $printDoc.Print()
-    Write-Host "Print successful"
-} catch {
-    Write-Error "Print error: $_"
-    exit 1
-} finally {
-    $printDoc.Dispose()
-}
-
-# Auto paper-cut strictly when -AutoCut is explicitly requested
-$shouldCut = $AutoCut -and $resolvedPrinter
-if ($shouldCut) {
     try {
-        # GS V 0 (0x1D, 0x56, 0x00) - Cut at current position with ZERO extra paper feed
-        [byte[]]$cutBytes = @(0x1D, 0x56, 0x00)
-        [RawPrinterHelper]::SendBytesToPrinter($resolvedPrinter, $cutBytes)
+        $printDoc.Print()
+        if (-not $SilentDaemon) { Write-Host "Print successful" }
     } catch {
-        Write-Warning "Paper cut warning: $_"
+        if (-not $Retried) {
+            # Cached printer may have been renamed/reconnected; refresh cache and retry once
+            Refresh-PrinterCache -Force
+            return (Invoke-ReceiptPrint -FilePath $FilePath -PrinterName $PrinterName -FontFamily $FontFamily -FontSize $FontSize -RestaurantName $RestaurantName -InstagramHandle $InstagramHandle -CustomerAddress $CustomerAddress -BillSlogan $BillSlogan -LogoPath $LogoPath -AutoCut:$AutoCut -IsKOT:$IsKOT -SilentDaemon:$SilentDaemon -Retried)
+        }
+        if ($SilentDaemon) {
+            throw "Print error: $_"
+        }
+        Write-Error "Print error: $_"
+        exit 1
+    } finally {
+        $printDoc.Dispose()
     }
+
+    # Auto paper-cut strictly when -AutoCut is explicitly requested
+    $shouldCut = $AutoCut -and $resolvedPrinter
+    if ($shouldCut) {
+        try {
+            Ensure-RawPrinterHelper
+            # GS V 0 (0x1D, 0x56, 0x00) - Cut at current position with ZERO extra paper feed
+            [byte[]]$cutBytes = @(0x1D, 0x56, 0x00)
+            [void][RawPrinterHelper]::SendBytesToPrinter($resolvedPrinter, $cutBytes)
+        } catch {
+            if (-not $SilentDaemon) { Write-Warning "Paper cut warning: $_" }
+        }
+    }
+
+    if (-not $SilentDaemon) { Write-Host "Success" }
+    return $true
 }
 
-Write-Host "Success"
+if ($Daemon) {
+    try {
+        [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
+        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    } catch {}
+
+    # Pre-warm caches & RawPrinterHelper ONCE at daemon startup (0ms on every subsequent KOT & Bill!)
+    Refresh-PrinterCache -Force
+    [void](Get-CachedFontSet -FamilyName "Poppins")
+    Ensure-RawPrinterHelper
+
+    [Console]::Out.WriteLine('{"ready":true}')
+    [Console]::Out.Flush()
+
+    while ($true) {
+        $inLine = [Console]::In.ReadLine()
+        if ($null -eq $inLine) { break }
+        $inLine = $inLine.Trim([char]0xFEFF, ' ', "`t", "`r", "`n")
+        if (-not $inLine) { continue }
+        $reqId = 0
+        try {
+            $req = $inLine | ConvertFrom-Json
+            if ($req.ping) {
+                [Console]::Out.WriteLine('{"pong":true}')
+                [Console]::Out.Flush()
+                continue
+            }
+            if ($req.shutdown) { break }
+            if ($null -ne $req.id) { $reqId = [int]$req.id }
+            $fFam = if ($req.fontFamily) { [string]$req.fontFamily } else { "Poppins" }
+            $fSz  = if ($req.fontSize)   { [float]$req.fontSize }   else { 10.5 }
+            $ok = Invoke-ReceiptPrint `
+                -FilePath ([string]$req.filePath) `
+                -PrinterName ([string]$req.printerName) `
+                -FontFamily $fFam `
+                -FontSize $fSz `
+                -RestaurantName ([string]$req.restaurantName) `
+                -InstagramHandle ([string]$req.instagramHandle) `
+                -CustomerAddress ([string]$req.customerAddress) `
+                -BillSlogan ([string]$req.billSlogan) `
+                -LogoPath ([string]$req.logoPath) `
+                -AutoCut ([bool]$req.autoCut) `
+                -IsKOT ([bool]$req.isKOT) `
+                -SilentDaemon
+            $resp = @{ id = $reqId; ok = [bool]$ok } | ConvertTo-Json -Compress
+            [Console]::Out.WriteLine($resp)
+            [Console]::Out.Flush()
+        } catch {
+            $errMsg = if ($_.Exception) { [string]$_.Exception.Message } else { [string]$_ }
+            $resp = @{ id = $reqId; ok = $false; error = $errMsg } | ConvertTo-Json -Compress
+            [Console]::Out.WriteLine($resp)
+            [Console]::Out.Flush()
+        }
+    }
+    exit 0
+}
+
+[void](Invoke-ReceiptPrint `
+    -FilePath $FilePath `
+    -PrinterName $PrinterName `
+    -FontFamily $FontFamily `
+    -FontSize $FontSize `
+    -RestaurantName $RestaurantName `
+    -InstagramHandle $InstagramHandle `
+    -CustomerAddress $CustomerAddress `
+    -BillSlogan $BillSlogan `
+    -LogoPath $LogoPath `
+    -AutoCut:([bool]$AutoCut) `
+    -IsKOT:([bool]$IsKOT))
 
 

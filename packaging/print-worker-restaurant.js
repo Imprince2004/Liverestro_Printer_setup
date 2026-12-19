@@ -17,7 +17,7 @@ import axios from 'axios';
 // Load config
 const configPath = process.argv[2] || './print-worker-config.json';
 if (!fs.existsSync(configPath)) {
-  console.error(`❌ Config file not found: ${configPath}`);
+  console.error(`[ERROR] Config file not found: ${configPath}`);
   console.error(`Please create print-worker-config.json with:`);
   console.error(`{
   "api_url": "https://pos.liverestro.com/api/v1",
@@ -30,12 +30,12 @@ if (!fs.existsSync(configPath)) {
 
 const config = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
 
-console.log(`╔════════════════════════════════════════════════╗`);
-console.log(`║   🖨️  Restaurant Print Worker                   ║`);
-console.log(`║   Polling for print jobs from production       ║`);
-console.log(`║   Restaurant ID: ${config.restaurant_id}                         ║`);
-console.log(`║   API: ${config.api_url.substring(0, 35)}... ║`);
-console.log(`╚════════════════════════════════════════════════╝\n`);
+console.log(`==================================================`);
+console.log(`Restaurant Print Worker`);
+console.log(`Polling for print jobs from production`);
+console.log(`Restaurant ID: ${config.restaurant_id}`);
+console.log(`API: ${config.api_url.substring(0, 35)}...`);
+console.log(`==================================================`);
 
 let lastSuccessfulPoll = Date.now();
 let backendConnected = true;
@@ -195,7 +195,7 @@ const api = axios.create({
 //     fs.writeFileSync(tempFile, cleanContent, 'ascii');
 //     // fs.writeFileSync(tempFile, content, 'utf-8');
 
-//     console.log(`   📄 Temp file: ${tempFile}`);
+//     console.log(`[INFO] Temp file: ${tempFile}`);
 
 //     // Detect platform and use appropriate printer command
 //     const platform = process.platform;
@@ -236,7 +236,7 @@ const api = axios.create({
 
 //     return true;
 //   } catch (error) {
-//     console.error(`   ❌ Print error: ${error.message}`);
+//     console.error(`[ERROR] Print error: ${error.message}`);
 // Global Bridge Directory for cross-session storage
 const GLOBAL_BRIDGE_DIR = path.join(process.env.ALLUSERSPROFILE || process.env.ProgramData || 'C:\\ProgramData', 'PrinterBridge');
 try {
@@ -259,9 +259,10 @@ function loadCustomerAddresses() {
   } catch (e) {
     customerAddresses = {};
   }
-  // Default seed address mapping
-  if (!customerAddresses["9408894448"]) {
-    customerAddresses["9408894448"] = "Vande Mataram Road, Gota, Ahmedabad";
+  // Remove legacy hardcoded seed entry if it was previously saved on disk
+  if (customerAddresses["9408894448"] === "Vande Mataram Road, Gota, Ahmedabad") {
+    delete customerAddresses["9408894448"];
+    saveCustomerAddresses();
   }
 }
 
@@ -287,12 +288,6 @@ function lookupCustomerAddress(phone, addressText = '') {
       return customerAddresses[cleanPhone];
     }
   }
-  if (addressText && typeof addressText === 'string') {
-    const trimmed = addressText.trim();
-    if (/^vande\s*mataram\s*road/i.test(trimmed) || /^vande\s*mataram/i.test(trimmed)) {
-      return "Vande Mataram Road, Gota, Ahmedabad";
-    }
-  }
   return null;
 }
 
@@ -313,11 +308,6 @@ function extractCustomerAddress(contentData, job) {
 
     if (typeof obj === 'string') {
       const trimmedVal = obj.trim();
-      if (!isIpAddress(trimmedVal) && !trimmedVal.includes('@') && !trimmedVal.startsWith('http') && trimmedVal.length > 5) {
-        if (/(?:street|road|rd|st|sector|sec|nagar|floor|shop|plot|near|opp|opposite|behind|complex|market|colony|chowk|marg|lane|block|city|pincode|pin|\d{6}|vande|gota)/i.test(trimmedVal)) {
-          foundAddresses.push(trimmedVal);
-        }
-      }
       if (trimmedVal.startsWith('{') || trimmedVal.startsWith('[')) {
         try {
           const parsed = JSON.parse(trimmedVal);
@@ -340,6 +330,8 @@ function extractCustomerAddress(contentData, job) {
     }
 
     for (const [key, value] of Object.entries(obj)) {
+      // Never extract restaurant header/footer text inside raw receipt content as a customer address
+      if (/^content$/i.test(key.trim())) continue;
       if (typeof value === 'string' && value.trim().length > 0) {
         const trimmedVal = value.trim();
         const isIpKey = /^(?:ip|ip_address|ipaddress|mac_address|server_ip|printer_ip|host|url|uri)$/i.test(key.trim());
@@ -410,7 +402,7 @@ function injectCompleteAddress(content, completeAddress) {
     }
 
     // Replace unlabelled street/road address lines in customer section
-    if (inCustomerSection && !replaced && !trimmed.includes(':') && /(?:street|road|rd|st|sector|sec|nagar|floor|shop|plot|near|opp|opposite|behind|complex|market|colony|chowk|marg|lane|block|city|pincode|pin|\d{6}|vande|gota)/i.test(trimmed)) {
+    if (inCustomerSection && !replaced && !trimmed.includes(':') && /(?:street|road|rd|st|sector|sec|nagar|floor|shop|plot|near|opp|opposite|behind|complex|market|colony|chowk|marg|lane|block|city|pincode|pin|\d{6})/i.test(trimmed)) {
       newLines.push(`Address: ${completeAddress}`);
       replaced = true;
       continue;
@@ -422,9 +414,15 @@ function injectCompleteAddress(content, completeAddress) {
   if (!replaced) {
     const finalLines = [];
     let injected = false;
+    let passedItemsOrFooter = false;
     for (const line of newLines) {
+      const t = line.trim();
+      if (/^(?:item|qty|price|amount|grand\s*total|sub\s*total|thank\s*you)/i.test(t)) {
+        passedItemsOrFooter = true;
+      }
       finalLines.push(line);
-      if (!injected && /^(?:Ph|Phone|Mob|Mobile|Contact|Tel)\s*[:.\-]/i.test(line.trim())) {
+      // Only inject below customer Ph: line in the header/customer section, NEVER after restaurant footer Ph:
+      if (!injected && !passedItemsOrFooter && /^(?:Ph|Phone|Mob|Mobile|Contact|Tel)\s*[:.\-]/i.test(t)) {
         finalLines.push(`Address: ${completeAddress}`);
         injected = true;
       }
@@ -552,20 +550,390 @@ function resolvePrinterForJob(job, content, contentData) {
   return { printerName: defaultBillTarget, role: 'Billing Printer' };
 }
 
+// Persistent PowerShell print daemons keyed by normalized printer name.
+// Eliminates per-job cold powershell.exe startup, script parsing, Add-Type/csc.exe
+// compilation, and WinSpool cache lookups (cuts 8-10s customer prints to <1s).
+const printDaemons = new Map();
+let nextDaemonReqId = 1;
+
+function normalizeDaemonKey(printerName) {
+  const clean = (printerName || 'default').trim().toLowerCase();
+  return clean || 'default';
+}
+
+function getPrintScriptPath() {
+  return path.join(path.resolve('.'), 'raw-print.ps1');
+}
+
+function getOrCreatePrintDaemon(printerKey, scriptPath) {
+  const existing = printDaemons.get(printerKey);
+  if (existing && !existing.exited) {
+    return existing;
+  }
+
+  const proc = spawn('powershell.exe', [
+    '-NoProfile',
+    '-NonInteractive',
+    '-WindowStyle',
+    'Hidden',
+    '-ExecutionPolicy',
+    'Bypass',
+    '-File',
+    scriptPath,
+    '-Daemon'
+  ], {
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe']
+  });
+
+  let stdoutBuf = '';
+  let readyResolve = null;
+  let readyReject = null;
+  let readySettled = false;
+
+  const readyPromise = new Promise((resolve, reject) => {
+    readyResolve = resolve;
+    readyReject = reject;
+  });
+  // Prevent unhandled rejection if daemon fails during background pre-warm
+  readyPromise.catch(() => {});
+
+  const daemon = {
+    key: printerKey,
+    proc,
+    exited: false,
+    ready: false,
+    readyPromise,
+    pending: new Map(),
+    readyTimer: null
+  };
+
+  daemon.readyTimer = setTimeout(() => {
+    if (!readySettled) {
+      readySettled = true;
+      const err = new Error(`Print daemon [${printerKey}] startup timed out`);
+      if (readyReject) readyReject(err);
+      try { proc.kill(); } catch (e) {}
+    }
+  }, 20000);
+  if (daemon.readyTimer.unref) daemon.readyTimer.unref();
+
+  const cleanupDaemon = (reasonErr) => {
+    if (daemon.exited) return;
+    daemon.exited = true;
+    if (daemon.readyTimer) {
+      clearTimeout(daemon.readyTimer);
+      daemon.readyTimer = null;
+    }
+    if (printDaemons.get(printerKey) === daemon) {
+      printDaemons.delete(printerKey);
+    }
+    if (!readySettled) {
+      readySettled = true;
+      if (readyReject) readyReject(reasonErr);
+    }
+    for (const [, entry] of daemon.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(reasonErr);
+    }
+    daemon.pending.clear();
+  };
+
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', (chunk) => {
+    stdoutBuf += chunk;
+    let nlIdx;
+    while ((nlIdx = stdoutBuf.indexOf('\n')) !== -1) {
+      const line = stdoutBuf.slice(0, nlIdx).replace(/^\uFEFF/, '').trim();
+      stdoutBuf = stdoutBuf.slice(nlIdx + 1);
+      if (!line) continue;
+      let msg = null;
+      try {
+        msg = JSON.parse(line);
+      } catch (e) {
+        continue;
+      }
+      if (msg.ready) {
+        if (!readySettled) {
+          readySettled = true;
+          daemon.ready = true;
+          if (daemon.readyTimer) {
+            clearTimeout(daemon.readyTimer);
+            daemon.readyTimer = null;
+          }
+          if (readyResolve) readyResolve(true);
+        }
+        continue;
+      }
+      if (msg.id !== undefined && daemon.pending.has(msg.id)) {
+        const entry = daemon.pending.get(msg.id);
+        daemon.pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        if (msg.ok) {
+          entry.resolve(true);
+        } else {
+          entry.reject(new Error(msg.error || 'Daemon print failed'));
+        }
+      }
+    }
+  });
+
+  // Drain stderr continuously so the child pipe can never block
+  if (proc.stderr) {
+    proc.stderr.on('data', () => {});
+  }
+
+  proc.on('error', (err) => {
+    cleanupDaemon(err);
+  });
+
+  proc.on('close', (code) => {
+    cleanupDaemon(new Error(`Print daemon [${printerKey}] exited with code ${code}`));
+  });
+
+  printDaemons.set(printerKey, daemon);
+  return daemon;
+}
+
+async function sendPrintJobToDaemon(printerToUse, scriptPath, payload) {
+  const key = normalizeDaemonKey(printerToUse);
+  const daemon = getOrCreatePrintDaemon(key, scriptPath);
+  await daemon.readyPromise;
+  if (daemon.exited || !daemon.proc || !daemon.proc.stdin || daemon.proc.stdin.destroyed) {
+    throw new Error(`Print daemon [${key}] is not available`);
+  }
+
+  const id = nextDaemonReqId++;
+  return await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      daemon.pending.delete(id);
+      const err = new Error(`Print daemon [${key}] timed out after 20s`);
+      try { daemon.proc.kill(); } catch (e) {}
+      reject(err);
+    }, 20000);
+    if (timer.unref) timer.unref();
+
+    daemon.pending.set(id, { resolve, reject, timer });
+    try {
+      daemon.proc.stdin.write(JSON.stringify({ id, ...payload }) + '\n', 'utf8');
+    } catch (writeErr) {
+      daemon.pending.delete(id);
+      clearTimeout(timer);
+      reject(writeErr);
+    }
+  });
+}
+
+function prewarmPrintDaemons() {
+  if (process.platform !== 'win32') return;
+  const scriptPath = getPrintScriptPath();
+  if (!fs.existsSync(scriptPath)) return;
+
+  const candidates = [
+    config.bill_printer_name,
+    config.kot_printer_name,
+    config.printer_name
+  ].filter(Boolean);
+
+  const seen = new Set();
+  if (candidates.length === 0) {
+    seen.add('default');
+  } else {
+    for (const name of candidates) {
+      seen.add(normalizeDaemonKey(name));
+    }
+  }
+
+  for (const key of seen) {
+    try {
+      const daemon = getOrCreatePrintDaemon(key, scriptPath);
+      daemon.readyPromise
+        .then(() => console.log(`[INFO] Print daemon ready [${key}]`))
+        .catch(() => {});
+    } catch (e) {
+      // Non-fatal: fallback will spawn on demand
+    }
+  }
+}
+
+function shutdownPrintDaemons(force = false) {
+  for (const [, daemon] of printDaemons) {
+    daemon.exited = true;
+    if (daemon.readyTimer) {
+      clearTimeout(daemon.readyTimer);
+      daemon.readyTimer = null;
+    }
+    try {
+      if (daemon.proc && daemon.proc.stdin && !daemon.proc.stdin.destroyed) {
+        daemon.proc.stdin.write('{"shutdown":true}\n', 'utf8');
+        daemon.proc.stdin.end();
+      }
+    } catch (e) {}
+    if (force) {
+      try { if (daemon.proc && !daemon.proc.killed) daemon.proc.kill(); } catch (e) {}
+    } else if (daemon.proc) {
+      const p = daemon.proc;
+      const t = setTimeout(() => {
+        try { if (!p.killed) p.kill(); } catch (e) {}
+      }, 1500);
+      if (t.unref) t.unref();
+    }
+  }
+  printDaemons.clear();
+}
+
+function cleanLogVal(val) {
+  if (val === null || val === undefined) return '';
+  return String(val).replace(/[^\x20-\x7E]/g, '').replace(/\s+/g, ' ').trim();
+}
+
+function extractJobLogDetails(rawContent, formattedContent, isKitchenTicket, contentData, job) {
+  const safeRaw = cleanLogVal((rawContent || '').replace(/\r?\n/g, '\n'));
+  const fmtLines = String(formattedContent || '').split(/\r?\n/);
+  const rawLines = String(rawContent || '').split(/\r?\n/);
+
+  let refLabel = isKitchenTicket ? 'KOT' : 'Bill';
+  let refNum = '';
+  if (isKitchenTicket) {
+    for (const line of fmtLines) {
+      const m = line.match(/\b(?:KOT|Token)\s*(?:No\.?|#)?\s*[:.\-]?\s*([A-Za-z0-9\-\/]+)/i);
+      if (m && /\d/.test(m[1])) { refNum = m[1]; break; }
+    }
+    if (!refNum && contentData) {
+      refNum = cleanLogVal(contentData.kot_number || contentData.kot_no || contentData.token_number || contentData.token || '');
+    }
+    if (!refNum && job) {
+      refNum = cleanLogVal(job.kot_number || job.token_number || '');
+    }
+  } else {
+    for (const line of fmtLines) {
+      const m = line.match(/\b(?:Bill|Invoice|Inv)\s*(?:No\.?|#)?\s*[:.\-]\s*([A-Za-z0-9\-\/]+)/i);
+      if (m && /\d/.test(m[1])) { refNum = m[1]; break; }
+    }
+    if (!refNum && contentData) {
+      refNum = cleanLogVal(contentData.bill_number || contentData.bill_no || contentData.invoice_no || '');
+    }
+    if (!refNum && job) {
+      refNum = cleanLogVal(job.bill_number || job.bill_no || '');
+    }
+  }
+
+  let tableFormatted = '';
+  for (const line of fmtLines) {
+    const m = line.match(/^\s*Table\s*[:.\-]\s*(.+)$/i);
+    if (m) { tableFormatted = cleanLogVal(m[1]); break; }
+  }
+  if (!tableFormatted) {
+    const orderType = getNonDineInOrderType(formattedContent, contentData, job);
+    if (orderType) tableFormatted = cleanLogVal(orderType);
+  }
+
+  let tableRaw = '';
+  for (const line of rawLines) {
+    const m = line.match(/^\s*Table\s*[:.\-]\s*(.+)$/i);
+    if (m) { tableRaw = cleanLogVal(m[1]); break; }
+  }
+
+  // Count distinct item lines between the column header separator and the next separator
+  let itemCount = 0;
+  let inItems = false;
+  let sawHeader = false;
+  for (const line of fmtLines) {
+    const t = cleanLogVal(line);
+    if (!t) continue;
+    if (/^[-=_*]{4,}$/.test(t)) {
+      if (inItems) break;
+      if (sawHeader) inItems = true;
+      continue;
+    }
+    if (!inItems && /\bItem\b/i.test(t) && /\bQty\b/i.test(t)) {
+      sawHeader = true;
+      continue;
+    }
+    if (inItems) {
+      // Skip modifier/note lines and wrapped continuation lines without a trailing qty/amount
+      if (/^[-*]/.test(t) || /^(?:Note|Remark|Cooking)/i.test(t)) continue;
+      if (isKitchenTicket) {
+        if (/^\s*\d+\s*x?\s+\S/i.test(t) || /\s+\d+\s*$/.test(t)) itemCount++;
+      } else {
+        if (/\s+\d+\s+[\d,.]+\s+[\d,.]+\s*$/.test(t)) itemCount++;
+      }
+    }
+  }
+
+  let totalQty = '';
+  for (const line of fmtLines) {
+    const m = line.match(/\b(?:Tot(?:al)?\s*Qty|Total\s*Items?)\s*[:.\-]?\s*(\d+(?:\.\d+)?)/i);
+    if (m) { totalQty = m[1]; break; }
+  }
+
+  let grandTotal = '';
+  if (!isKitchenTicket) {
+    for (const line of fmtLines) {
+      const m = line.match(/\bGrand\s*Total\s*[:.\-]?\s*(?:Rs\.?|INR)?\s*([\d,]+\.\d{2}|\d+)/i);
+      if (m) { grandTotal = m[1]; break; }
+    }
+    if (!grandTotal) {
+      for (const line of fmtLines) {
+        if (/Sub\s*Total|S\.?\s*Total|Total\s*Qty/i.test(line)) continue;
+        const m = line.match(/^\s*Total\s*[:.\-]?\s*(?:Rs\.?|INR)?\s*([\d,]+\.\d{2})/i);
+        if (m) { grandTotal = m[1]; break; }
+      }
+    }
+  }
+
+  const parts = [];
+  if (refNum) parts.push(`${refLabel}: ${refNum}`);
+  if (tableFormatted) parts.push(`Table: ${tableFormatted}`);
+  if (tableRaw && tableRaw.toLowerCase() !== tableFormatted.toLowerCase()) {
+    parts.push(`RawTable: ${tableRaw}`);
+  }
+  if (itemCount > 0) parts.push(`Items: ${itemCount}`);
+  if (totalQty) parts.push(`Qty: ${totalQty}`);
+  if (grandTotal) parts.push(`Total: ${grandTotal}`);
+
+  // Also grab KOT/Bill date-time if present
+  for (const line of fmtLines) {
+    const m = line.match(/^\s*Date\s*[:.\-]\s*(.+)$/i);
+    if (m) {
+      const dt = cleanLogVal(m[1]);
+      if (dt) parts.push(`Date: ${dt}`);
+      break;
+    }
+  }
+
+  void safeRaw;
+  return parts.join(' | ');
+}
+
+let tempFileSeq = 0;
+
 async function printLocally(jobId, content, completeAddress = '', targetPrinter = '', contentData = null, job = null) {
+  const tStart = Date.now();
+  const isKitchenTicket = (job && (job.job_type === 'kot' || job.job_type === 'kitchen')) || isKOT(content);
+  const ticketLabel = isKitchenTicket ? 'KOT' : 'BILL';
+  let printMode = 'os';
+  let shouldAutoCut = false;
+  let resolvedTarget = targetPrinter || '';
   try {
-    const tempFile = path.join(os.tmpdir(), `print_${jobId}_${Date.now()}.txt`);
+    const tempFile = path.join(os.tmpdir(), `print_${jobId}_${++tempFileSeq}_${Date.now()}.txt`);
 
     // 1. Sanitize all Unicode symbols into standard ASCII
     let cleanContent = sanitizeForThermalPrinter(content);
+    const rawSanitized = cleanContent;
 
     // 2. Format to full 46-column width (0 margin, edge-to-edge stretching for 80mm roll)
     cleanContent = formatReceipt(cleanContent, 46, contentData, job);
 
+    // Log structured Bill/KOT details (clean ASCII, zero garbage)
+    const detailSummary = extractJobLogDetails(rawSanitized, cleanContent, isKitchenTicket, contentData, job);
+    console.log(`[INFO] ==================================================`);
+    console.log(`[INFO] ${ticketLabel} Details | Job: ${jobId}${detailSummary ? ' | ' + detailSummary : ''} | Printer: ${resolvedTarget || config.printer_name || 'default'}`);
+
     // Write clean UTF-8 file with BOM (\uFEFF) for Windows PowerShell GDI printing
     fs.writeFileSync(tempFile, '\uFEFF' + cleanContent.trimEnd(), 'utf-8');
 
-    console.log(`   📄 Temp file: ${tempFile}`);
+    console.log(`[INFO] Temp file: ${tempFile}`);
 
     // Detect platform and use appropriate printer command
     const platform = process.platform;
@@ -574,118 +942,117 @@ async function printLocally(jobId, content, completeAddress = '', targetPrinter 
       // macOS
       const printerArg = targetPrinter ? `-d "${targetPrinter}"` : (config.printer_name ? `-d "${config.printer_name}"` : '');
       const command = `/usr/bin/lpr ${printerArg} "${tempFile}"`;
-      console.log(`   🖨️  Executing: ${command}`);
+      console.log(`[INFO] Executing: ${command}`);
       execSync(command);
     } else if (platform === 'win32') {
       // Windows
-      const scriptPath = path.join(
-        path.resolve('.'),
-        'raw-print.ps1'
-      );
-
-      const isKitchenTicket = (job && (job.job_type === 'kot' || job.job_type === 'kitchen')) || isKOT(content);
-
-      const args = [
-        '-NoProfile',
-        '-NonInteractive',
-        '-WindowStyle',
-        'Hidden',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        scriptPath,
-        '-FilePath',
-        tempFile
-      ];
+      const scriptPath = getPrintScriptPath();
 
       // Use specific target printer if resolved, otherwise fallback appropriately by ticket type
       let printerToUse = targetPrinter;
       if (!printerToUse || printerToUse.toLowerCase() === 'default') {
         printerToUse = isKitchenTicket ? (config.kot_printer_name || config.printer_name || '') : (config.bill_printer_name || config.printer_name || '');
       }
-      if (printerToUse) {
-        args.push(
-          '-PrinterName',
-          printerToUse
-        );
-      }
+      resolvedTarget = printerToUse || 'default';
 
-      if (isKitchenTicket) {
-        args.push('-IsKOT');
-        // Only send AutoCut raw command to dedicated kitchen printer that needs raw cut
-        const isBillPrinterTarget = config.bill_printer_name && printerToUse &&
-          (printerToUse.toLowerCase() === config.bill_printer_name.toLowerCase());
-        if (!isBillPrinterTarget) {
-          args.push('-AutoCut');
-        }
-      }
+      // Only send AutoCut raw command to dedicated kitchen printer that needs raw cut
+      const isBillPrinterTarget = config.bill_printer_name && printerToUse &&
+        (printerToUse.toLowerCase() === config.bill_printer_name.toLowerCase());
+      shouldAutoCut = isKitchenTicket && !isBillPrinterTarget;
 
       // Restaurant name (prefer config.restaurant_name, then job/contentData payload)
       const restName = (config.restaurant_name && config.restaurant_name.trim()) ||
         (job && (job.restaurant_name || job.outlet_name || job.restaurant)) ||
         (contentData && (contentData.restaurant_name || contentData.outlet_name || contentData.restaurant || (contentData.order && (contentData.order.restaurant_name || contentData.order.outlet_name))));
 
-      if (restName) {
-        args.push(
-          '-RestaurantName',
-          String(restName).trim()
-        );
+      const daemonPayload = {
+        filePath: tempFile,
+        printerName: printerToUse || '',
+        fontFamily: 'Poppins',
+        fontSize: 10.5,
+        restaurantName: restName ? String(restName).trim() : '',
+        instagramHandle: config.instagram_handle || '',
+        customerAddress: completeAddress || '',
+        billSlogan: (config.bill_slogan && String(config.bill_slogan).trim()) ? String(config.bill_slogan).trim() : '',
+        logoPath: (config.logo_path && String(config.logo_path).trim()) ? String(config.logo_path).trim() : '',
+        autoCut: Boolean(shouldAutoCut),
+        isKOT: Boolean(isKitchenTicket)
+      };
+
+      console.log(`[INFO] Printing silently to ${printerToUse || 'default'}...`);
+
+      let printedViaDaemon = false;
+      try {
+        await sendPrintJobToDaemon(printerToUse, scriptPath, daemonPayload);
+        printedViaDaemon = true;
+        printMode = 'daemon';
+      } catch (daemonErr) {
+        console.warn(`[WARN] Daemon print fallback (${daemonErr.message})`);
       }
 
-      // Instagram handle
-      if (config.instagram_handle) {
-        args.push(
-          '-InstagramHandle',
-          config.instagram_handle
-        );
-      }
+      if (!printedViaDaemon) {
+        printMode = 'fallback';
+        const args = [
+          '-NoProfile',
+          '-NonInteractive',
+          '-WindowStyle',
+          'Hidden',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          scriptPath,
+          '-FilePath',
+          tempFile
+        ];
 
-      // Complete customer address (avoids any truncation)
-      if (completeAddress) {
-        args.push(
-          '-CustomerAddress',
-          completeAddress
-        );
-      }
+        if (printerToUse) {
+          args.push('-PrinterName', printerToUse);
+        }
+        if (isKitchenTicket) {
+          args.push('-IsKOT');
+          if (shouldAutoCut) {
+            args.push('-AutoCut');
+          }
+        }
+        if (daemonPayload.restaurantName) {
+          args.push('-RestaurantName', daemonPayload.restaurantName);
+        }
+        if (daemonPayload.instagramHandle) {
+          args.push('-InstagramHandle', daemonPayload.instagramHandle);
+        }
+        if (daemonPayload.customerAddress) {
+          args.push('-CustomerAddress', daemonPayload.customerAddress);
+        }
+        if (daemonPayload.billSlogan) {
+          args.push('-BillSlogan', daemonPayload.billSlogan);
+        }
+        if (daemonPayload.logoPath) {
+          args.push('-LogoPath', daemonPayload.logoPath);
+        }
 
-      // Optional Bill Slogan / Heading
-      if (config.bill_slogan && String(config.bill_slogan).trim()) {
-        args.push(
-          '-BillSlogan',
-          String(config.bill_slogan).trim()
-        );
-      }
-
-      // Optional Restaurant Logo
-      if (config.logo_path && String(config.logo_path).trim()) {
-        args.push(
-          '-LogoPath',
-          String(config.logo_path).trim()
-        );
-      }
-
-      console.log(`   🖨️  Printing silently to ${printerToUse || 'default'}...`);
-
-      await new Promise((resolve, reject) => {
-        const child = spawn('powershell.exe', args, {
-          windowsHide: true,
-          stdio: 'ignore'
+        await new Promise((resolve, reject) => {
+          const child = spawn('powershell.exe', args, {
+            windowsHide: true,
+            stdio: 'ignore'
+          });
+          child.on('close', (code) => {
+            if (code === 0) resolve(true);
+            else reject(new Error(`PowerShell printing failed with exit code ${code}`));
+          });
+          child.on('error', reject);
         });
-        child.on('close', (code) => {
-          if (code === 0) resolve(true);
-          else reject(new Error(`PowerShell printing failed with exit code ${code}`));
-        });
-        child.on('error', reject);
-      });
+      }
     } else {
       // Linux
       const printerArg = targetPrinter ? `-d "${targetPrinter}"` : (config.printer_name ? `-d "${config.printer_name}"` : '');
       const command = `lp ${printerArg} "${tempFile}"`;
-      console.log(`   🖨️  Executing: ${command}`);
+      console.log(`[INFO] Executing: ${command}`);
       execSync(command);
     }
 
-    console.log(`   ✅ Print command executed successfully`);
+    const cutFlag = isKitchenTicket ? ` | AutoCut: ${shouldAutoCut ? 'yes' : 'no'}` : '';
+    console.log(`[INFO] ${ticketLabel} Printed | Job: ${jobId} | Mode: ${printMode}${cutFlag} | Printer: ${resolvedTarget || 'default'} | Time: ${Date.now() - tStart}ms`);
+    console.log(`[INFO] ==================================================`);
     setPrinterState(true);
 
     // Cleanup
@@ -699,7 +1066,8 @@ async function printLocally(jobId, content, completeAddress = '', targetPrinter 
 
     return true;
   } catch (error) {
-    console.error(`   ❌ Print error: ${error.message}`);
+    console.error(`[ERROR] Print error: ${error.message}`);
+    console.log(`[INFO] ==================================================`);
     setPrinterState(false, error.message);
     writeHeartbeat("healthy");
     return false;
@@ -733,7 +1101,16 @@ function sanitizeForThermalPrinter(text) {
  */
 function isKOT(text) {
   if (!text || typeof text !== 'string') return false;
-  return /(?:kitchen\s*order|kot\s*#|kot\s*:|kot\s*-|\bkot\b|k\.o\.t|order\s*#.*kot|\bkitchen\b)/i.test(text);
+  if (/(?:kitchen\s*order|kot\s*#|kot\s*:|kot\s*-|\bkot\b|k\.o\.t|order\s*#.*kot|\bkitchen\b)/i.test(text)) {
+    return true;
+  }
+  // Catch Pickup/Takeaway/Delivery kitchen tickets that omit the word "KOT" (no bill totals/prices/GST)
+  const hasOrderOrToken = /\b(?:token\s*#|token\s*no\.?|token\s*:|order\s*#)\s*\d+/i.test(text);
+  const hasBillMarkers = /\b(?:grand\s*total|sub\s*total|s\.?\s*total|tax\s*invoice|retail\s*invoice|gstin|bill\s*:|bill\s*no\.?|invoice|price\s+amount|cgst|sgst)\b/i.test(text);
+  if (hasOrderOrToken && !hasBillMarkers) {
+    return true;
+  }
+  return false;
 }
 
 // Persistent Table Cache & Mappings across Orders, Tokens, Bills, and Zones
@@ -911,12 +1288,20 @@ function extractOrderItemsSignature(rawText) {
 function lookupRecentTable(hall = '', billNo = '', token = '', itemSig = '', maxAgeMs = 86400000) {
   const now = Date.now();
 
+  const normalizeZoneForCompare = (z) => {
+    if (!z || typeof z !== 'string') return '';
+    return z.trim().toLowerCase().split('/')[0].replace(/\bnon[\s\-_]*ac\b/g, 'non ac').replace(/\s+/g, ' ').trim();
+  };
+  const hasNonAc = (z) => /\bnon[\s\-_]*ac\b/i.test(z || '');
+
   const isZoneCompatible = (entry) => {
     if (!entry || !isValidTableNumber(entry.table) || (now - entry.timestamp >= maxAgeMs)) return false;
     if (!hall || !entry.hall) return true;
-    const hCur = hall.trim().toLowerCase().split('/')[0].trim();
-    const hEnt = entry.hall.trim().toLowerCase().split('/')[0].trim();
-    return !hCur || !hEnt || hCur === hEnt || hCur.includes(hEnt) || hEnt.includes(hCur);
+    const hCur = normalizeZoneForCompare(hall);
+    const hEnt = normalizeZoneForCompare(entry.hall);
+    if (!hCur || !hEnt) return true;
+    if (hasNonAc(hCur) !== hasNonAc(hEnt)) return false;
+    return hCur === hEnt || hCur.startsWith(hEnt) || hEnt.startsWith(hCur);
   };
 
   // 1. Exact match by Bill / Order ID
@@ -942,9 +1327,9 @@ function lookupRecentTable(hall = '', billNo = '', token = '', itemSig = '', max
   // 3. Exact match by item signature (or normalized / sorted signature for wrapped or reordered items)
   if (itemSig && typeof itemSig === 'string' && itemSig.trim()) {
     const rawKey = itemSig.trim();
+    const compactClean = rawKey.replace(/[^a-z0-9:|]/g, '');
     let entry = recentTablesByItems.get(rawKey);
     if (!isZoneCompatible(entry)) {
-      const compactClean = rawKey.replace(/[^a-z0-9:|]/g, '');
       entry = recentTablesByItems.get('compact:' + compactClean);
       if (!isZoneCompatible(entry) && compactClean) {
         const sortedClean = compactClean.split('|').filter(Boolean).sort().join('|');
@@ -953,6 +1338,45 @@ function lookupRecentTable(hall = '', billNo = '', token = '', itemSig = '', max
     }
     if (isZoneCompatible(entry)) {
       return entry;
+    }
+
+    // 3b. Partial/subset KOT-to-Bill item overlap fallback within the SAME compatible zone (handles multi-KOT bills)
+    if (compactClean && hall) {
+      const billItems = new Set(
+        compactClean.split('|').filter(Boolean).map(p => p.replace(/:\d+$/, ''))
+      );
+      if (billItems.size > 0) {
+        const scoreByTable = new Map();
+        for (const [k, cand] of recentTablesByItems.entries()) {
+          if (!k.startsWith('compact:') || !isZoneCompatible(cand)) continue;
+          const kotStr = k.slice('compact:'.length);
+          const kotItems = kotStr.split('|').filter(Boolean).map(p => p.replace(/:\d+$/, ''));
+          if (kotItems.length === 0) continue;
+          let matchedCount = 0;
+          for (const ki of kotItems) {
+            if (billItems.has(ki)) matchedCount++;
+          }
+          if (matchedCount > 0 && matchedCount === kotItems.length) {
+            const tKey = cand.table.trim().toLowerCase();
+            const prev = scoreByTable.get(tKey) || { hall: cand.hall, table: cand.table, score: 0, timestamp: 0, items: new Set() };
+            for (const ki of kotItems) {
+              if (!prev.items.has(ki)) {
+                prev.items.add(ki);
+                prev.score += 1;
+              }
+            }
+            if (cand.timestamp > prev.timestamp) prev.timestamp = cand.timestamp;
+            scoreByTable.set(tKey, prev);
+          }
+        }
+        const candidates = Array.from(scoreByTable.values()).sort((a, b) => (b.score - a.score) || (b.timestamp - a.timestamp));
+        if (candidates.length === 1) {
+          return { hall: candidates[0].hall, table: candidates[0].table, timestamp: candidates[0].timestamp };
+        }
+        if (candidates.length > 1 && candidates[0].score > candidates[1].score && candidates[0].score >= 2) {
+          return { hall: candidates[0].hall, table: candidates[0].table, timestamp: candidates[0].timestamp };
+        }
+      }
     }
   }
 
@@ -1012,6 +1436,15 @@ function formatTableDisplay(hall, table, originalRaw = '') {
     const idx = tableKeywordMatch.index;
     zonePart = text.slice(0, idx).trim();
     tablePart = text.slice(idx).trim();
+    if (!zonePart && tablePart.includes('/')) {
+      const slashIdx = tablePart.lastIndexOf('/');
+      const leftSide = tablePart.slice(0, slashIdx).trim();
+      const rightSide = tablePart.slice(slashIdx + 1).trim();
+      if (/\d/.test(leftSide) && rightSide && !/\d/.test(rightSide)) {
+        zonePart = rightSide;
+        tablePart = leftSide;
+      }
+    }
   } else if (text.includes('/')) {
     // Split by last slash if no "Table" keyword
     const lastSlashIdx = text.lastIndexOf('/');
@@ -1033,6 +1466,13 @@ function formatTableDisplay(hall, table, originalRaw = '') {
       zonePart = text;
       tablePart = '';
     }
+  }
+
+  // Handle reversed zone-second format like "4 / Non AC" or "Table 4 - Non AC"
+  if (zonePart && tablePart && /\d/.test(zonePart) && !/\d/.test(tablePart) && !/^(?:table|tab|null|undefined|none|[Nn])$/i.test(tablePart)) {
+    const tmpZ = tablePart;
+    tablePart = zonePart;
+    zonePart = tmpZ;
   }
 
   // If zonePart was empty but hall was passed
@@ -1148,6 +1588,15 @@ function formatTableDisplay(hall, table, originalRaw = '') {
     formattedTable = `Table - ${digitsOnly || table}`;
   }
 
+  // Normalize AC / Non-AC casing cleanly (e.g. "Non Ac" -> "Non AC", "ac" -> "AC")
+  if (zonePart) {
+    zonePart = zonePart
+      .replace(/\bnon[\s\-_]*ac\b/gi, 'Non AC')
+      .replace(/\bac\b/gi, 'AC')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
   // If zonePart exists, format as "Zone Name / Table - N"
   if (zonePart && formattedTable) {
     return `${zonePart} / ${formattedTable}`;
@@ -1176,6 +1625,15 @@ function parseSingleTableString(existingText) {
     const idx = tableKeywordMatch.index;
     hall = raw.slice(0, idx).trim();
     table = raw.slice(idx).trim();
+    if (!hall && table.includes('/')) {
+      const slashIdx = table.lastIndexOf('/');
+      const leftSide = table.slice(0, slashIdx).trim();
+      const rightSide = table.slice(slashIdx + 1).trim();
+      if (/\d/.test(leftSide) && rightSide && !/\d/.test(rightSide)) {
+        hall = rightSide;
+        table = leftSide;
+      }
+    }
   } else if (raw.includes('/')) {
     const lastSlashIdx = raw.lastIndexOf('/');
     hall = raw.slice(0, lastSlashIdx).trim();
@@ -1194,6 +1652,12 @@ function parseSingleTableString(existingText) {
     } else {
       hall = raw;
     }
+  }
+
+  if (hall && table && /\d/.test(hall) && !/\d/.test(table) && !/^(?:table|tab|null|undefined|none|[Nn])$/i.test(table)) {
+    const tmpH = table;
+    table = hall;
+    hall = tmpH;
   }
 
   hall = hall.replace(/^[\s\/\-_:]+|[\s\/\-_:]+$/g, '').trim();
@@ -1259,7 +1723,10 @@ function extractStructuredTableDetails(contentData, job, existingText = '') {
           if (parsed.table && !table) table = parsed.table;
           continue;
         }
-        if (!trimmed.includes(':') && !/^\d+\s*[xX]\s+/.test(trimmed) && /^(?:.*?[\/\-]\s*.*?\b(?:Table|Tab)\s*[-#:]?\s*\d+[A-Za-z]?|.*?\b(?:Table|Tab)\s*[-#:]?\s*\d+[A-Za-z]?)$/i.test(trimmed)) {
+        if (!trimmed.includes(':') && !/^\d+\s*[xX]\s+/.test(trimmed) && (
+          /^(?:.*?[\/\-]\s*.*?\b(?:Table|Tab)\s*[-#:]?\s*\d+[A-Za-z]?|.*?\b(?:Table|Tab)\s*[-#:]?\s*\d+[A-Za-z]?)$/i.test(trimmed) ||
+          /^(?:Non[\s\-_]*AC|AC|Main\s*Hall|Hall|Outdoor|Garden(?:\s*Area)?|Compound(?:\s*Area)?|VIP|Terrace|Roof)\s*[\/\-]\s*(?:Table\s*[-#:]?\s*)?\d+[A-Za-z]?$/i.test(trimmed)
+        )) {
           const parsed = parseSingleTableString(trimmed);
           if (parsed.hall && (!hall || parsed.hall.length > hall.length)) hall = parsed.hall;
           if (parsed.table && !table) table = parsed.table;
@@ -1711,7 +2178,10 @@ function formatKOT(text, targetWidth = 46, contentData = null, job = null) {
       continue;
     }
 
-    if (!hasPrintedTable && /^(?:.*?[\/\-]\s*.*?\b(?:Table|Tab)\s*[-#:]?\s*\d+[A-Za-z]?|.*?\b(?:Table|Tab)\s*[-#:]?\s*\d+[A-Za-z]?)$/i.test(trimmed) && !/^\d+\s*[xX]\s+/i.test(trimmed)) {
+    if (!hasPrintedTable && !/^\d+\s*[xX]\s+/i.test(trimmed) && !trimmed.includes(':') && (
+      /^(?:.*?[\/\-]\s*.*?\b(?:Table|Tab)\s*[-#:]?\s*\d+[A-Za-z]?|.*?\b(?:Table|Tab)\s*[-#:]?\s*\d+[A-Za-z]?)$/i.test(trimmed) ||
+      /^(?:Non[\s\-_]*AC|AC|Main\s*Hall|Hall|Outdoor|Garden(?:\s*Area)?|Compound(?:\s*Area)?|VIP|Terrace|Roof)\s*[\/\-]\s*(?:Table\s*[-#:]?\s*)?\d+[A-Za-z]?$/i.test(trimmed)
+    )) {
       collectingAddress = false;
       const cleaned = formatTableDisplay(ticketTableDetails.hall, ticketTableDetails.table, trimmed);
       const spec = getNonDineInOrderType(cleaned);
@@ -2153,7 +2623,7 @@ function formatBill(text, targetWidth = 46, contentData = null, job = null) {
         processedLines.push(`Table: ${formattedTableString}`);
         hasPrintedTable = true;
       }
-      const headerLine = 'Item'.padEnd(18) + 'Qty'.padStart(3) + 'Price'.padStart(8) + 'Amount'.padStart(9);
+      const headerLine = 'Item'.padEnd(26) + 'Qty'.padStart(3) + 'Price'.padStart(8) + 'Amount'.padStart(9);
       processedLines.push(headerLine);
       continue;
     }
@@ -2180,7 +2650,7 @@ function formatBill(text, targetWidth = 46, contentData = null, job = null) {
           } else if (/\d$/.test(fullName) && /^\d/.test(part)) {
             // Continuation of split numbers (e.g. "2" + "50" -> "250")
             fullName += part;
-          } else if (/[\a-zA-Z\u0A80-\u0AFF\u0900-\u097F]$/.test(fullName) && /^[\a-zA-Z\u0A80-\u0AFF\u0900-\u097F]/.test(part)) {
+          } else if (/[a-zA-Z\u0A80-\u0AFF\u0900-\u097F]$/.test(fullName) && /^[a-z\u0A80-\u0AFF\u0900-\u097F]/.test(part)) {
             // Continuation of split English/Gujarati/Hindi words without space (e.g. "ચી" + "ઝ" -> "ચીઝ")
             fullName += part;
           } else if (/[\-\/]$/.test(fullName) && /^\w/.test(part)) {
@@ -2195,7 +2665,7 @@ function formatBill(text, targetWidth = 46, contentData = null, job = null) {
       const qty = itemMatch[2];
       const price = itemMatch[3];
       const amount = itemMatch[4];
-      const nameColWidth = 18;
+      const nameColWidth = 26;
 
       if (getVisualWidth(fullName) <= nameColWidth) {
         const padLen = nameColWidth + (fullName.length - getVisualWidth(fullName));
@@ -2662,8 +3132,11 @@ function formatBill(text, targetWidth = 46, contentData = null, job = null) {
       continue;
     }
 
-    // 8.5 Standalone table line without colon in Bill header (e.g. "Non AC / Non AC Table - 4")
-    if (!hasPrintedTable && !seenItemTable && !trimmed.includes(':') && /^(?:.*?[\/\-]\s*.*?\b(?:Table|Tab)\s*[-#:]?\s*\d+[A-Za-z]?|.*?\b(?:Table|Tab)\s*[-#:]?\s*\d+[A-Za-z]?)$/i.test(trimmed)) {
+    // 8.5 Standalone table line without colon in Bill header (e.g. "Non AC / Non AC Table - 4" or "Non AC - 4")
+    if (!hasPrintedTable && !seenItemTable && !trimmed.includes(':') && (
+      /^(?:.*?[\/\-]\s*.*?\b(?:Table|Tab)\s*[-#:]?\s*\d+[A-Za-z]?|.*?\b(?:Table|Tab)\s*[-#:]?\s*\d+[A-Za-z]?)$/i.test(trimmed) ||
+      /^(?:Non[\s\-_]*AC|AC|Main\s*Hall|Hall|Outdoor|Garden(?:\s*Area)?|Compound(?:\s*Area)?|VIP|Terrace|Roof)\s*[\/\-]\s*(?:Table\s*[-#:]?\s*)?\d+[A-Za-z]?$/i.test(trimmed)
+    )) {
       const cleanedTable = formattedTableString || formatTableDisplay(ticketTableDetails.hall, ticketTableDetails.table, trimmed);
       processedLines.push(`Table: ${cleanedTable || trimmed}`);
       hasPrintedTable = true;
@@ -2710,9 +3183,9 @@ function formatReceipt(text, targetWidth = 46, contentData = null, job = null) {
 async function markJobCompleted(jobId) {
   try {
     await api.put(`/print-queue/${jobId}/completed`);
-    console.log(`   ✅ Job ${jobId} marked as completed`);
+    console.log(`[INFO] Job ${jobId} marked as completed`);
   } catch (error) {
-    console.error(`   ❌ Failed to mark job completed: ${error.message}`);
+    console.error(`[ERROR] Failed to mark job completed: ${error.message}`);
   }
 }
 
@@ -2724,9 +3197,9 @@ async function markJobFailed(jobId, errorMsg) {
     await api.put(`/print-queue/${jobId}/failed`, {
       error_message: errorMsg
     });
-    console.log(`   ❌ Job ${jobId} marked as failed`);
+    console.log(`[WARN] Job ${jobId} marked as failed`);
   } catch (error) {
-    console.error(`   ❌ Failed to mark job failed: ${error.message}`);
+    console.error(`[ERROR] Failed to mark job failed: ${error.message}`);
   }
 }
 
@@ -2752,13 +3225,13 @@ function acquireLock() {
       if (pid && !isNaN(pid) && pid !== process.pid) {
         try {
           process.kill(pid, 0); // Check if process is currently running
-          console.error(`\n❌ ERROR: Another instance of Print Worker (PID: ${pid}) is already running!`);
-          console.error(`   Running multiple instances causes duplicate receipt prints.`);
-          console.error(`   Exiting this process immediately to prevent duplicate prints.\n`);
+          console.error(`[ERROR] Another instance of Print Worker (PID: ${pid}) is already running.`);
+          console.error(`[ERROR] Running multiple instances causes duplicate receipt prints.`);
+          console.error(`[ERROR] Exiting this process immediately to prevent duplicate prints.`);
           process.exit(0);
         } catch (e) {
           // PID is dead, safe to overwrite stale lock
-          console.log(`⚠️  Cleaned up stale lock file from PID ${pid}`);
+          console.log(`[WARN] Cleaned up stale lock file from PID ${pid}`);
         }
       }
     } catch (e) { }
@@ -2788,7 +3261,7 @@ function loadProcessedJobs() {
       const data = JSON.parse(fs.readFileSync(PROCESSED_JOBS_FILE, 'utf-8'));
       if (Array.isArray(data)) {
         processedJobIds = new Set(data.slice(-500)); // Keep last 500 jobs
-        console.log(`📂 Loaded ${processedJobIds.size} previously processed job(s) from cache.`);
+        console.log(`[INFO] Loaded ${processedJobIds.size} previously processed job(s) from cache.`);
       }
     }
   } catch (e) {
@@ -2806,13 +3279,15 @@ function saveProcessedJob(jobId) {
 
 // 3. Debounce identical receipt content received within 5 seconds on the SAME printer
 const recentContentHashes = new Map();
+const failedJobRetries = new Map();
 
-function isDuplicateContent(content, targetPrinter = '', jobId = '') {
+function isDuplicateContent(content, targetPrinter = '', jobId = '', metaKey = '') {
   if (!content || typeof content !== 'string') return false;
   const normalized = content.trim().replace(/\s+/g, ' ');
   const pName = (typeof targetPrinter === 'object' && targetPrinter !== null) ? (targetPrinter.printerName || '') : String(targetPrinter || '');
   const pKey = (pName || 'default').trim().toLowerCase();
-  const key = `${pKey}:::${normalized}`;
+  const extraKey = metaKey ? `:::${String(metaKey).trim()}` : '';
+  const key = `${pKey}${extraKey}:::${normalized}`;
   const now = Date.now();
 
   if (recentContentHashes.has(key)) {
@@ -2853,7 +3328,7 @@ async function pollPrintJobs() {
     writeHeartbeat("healthy");
 
     if (!response.data.success) {
-      console.error(`   ❌ API error: ${response.data.message}`);
+      console.error(`[ERROR] API error: ${response.data.message}`);
       return;
     }
 
@@ -2870,13 +3345,13 @@ async function pollPrintJobs() {
       return;
     }
 
-    console.log(`\n📋 Found ${newJobs.length} pending job(s)`);
+    console.log(`[INFO] Found ${newJobs.length} pending job(s)`);
 
     await Promise.all(newJobs.map(async (job) => {
       // Mark as being processed locally immediately to prevent duplicate pick up
       saveProcessedJob(job.job_id);
 
-      console.log(`📤 Processing Job ${job.job_id} (${job.job_type})`);
+      console.log(`[INFO] Processing Job ${job.job_id} (${job.job_type})`);
 
       try {
         try {
@@ -2893,17 +3368,22 @@ async function pollPrintJobs() {
 
         let content = (contentData && contentData.content) ? contentData.content : (typeof contentData === 'string' ? contentData : JSON.stringify(contentData));
 
-        // Extract customer phone number from content/contentData
-        const phoneMatch = content.match(/(?:ph|phone|mob|mobile|contact|tel)\s*[:.\-]?\s*(\+?[\d\s\-]{7,15})/i) || content.match(/(\+?91[\-\s]?)?[6-9]\d{9}/);
-        const customerPhone = phoneMatch ? (phoneMatch[1] || phoneMatch[0]) : '';
+        // Only extract/lookup customer address from explicit structured fields or real Delivery/Address lines
+        // (Never treat restaurant footer phone number as customer phone!)
+        const rawAddrMatch = content.match(/(?:address|addr|location|delivery\s*address)\s*[:.\-]?\s*(.*)/i);
+        const rawAddrText = rawAddrMatch ? rawAddrMatch[1].trim() : '';
+        const isDeliveryOrder = (job && String(job.job_type || '').toLowerCase() === 'delivery') || /\b(?:home\s*delivery|delivery\s*order|order\s*type\s*[:.\-]?\s*delivery)\b/i.test(content);
 
-        // Extract complete untruncated customer address from order/customer details if available
+        // Read phone only from the header/customer section (before Item / Total / Thank You)
+        const headerSection = content.split(/\b(?:Item\s+Qty|Grand\s*Total|Sub\s*Total|Thank\s*You)/i)[0] || '';
+        const phoneMatch = headerSection.match(/(?:ph|phone|mob|mobile|contact|tel)\s*[:.\-]?\s*(\+?[\d\s\-]{7,15})/i);
+        const customerPhone = phoneMatch ? phoneMatch[1] : '';
+
+        // Extract complete untruncated customer address from explicit structured payload fields
         let completeAddress = extractCustomerAddress(contentData, job);
-        
-        // If not found in payload fields, lookup from persistent store or keyword match
-        if (!completeAddress || completeAddress.endsWith('Go')) {
-          const rawAddrMatch = content.match(/(?:address|addr|location|delivery\s*address)\s*[:.\-]?\s*(.*)/i);
-          const rawAddrText = rawAddrMatch ? rawAddrMatch[1].trim() : '';
+
+        // If not found in payload fields, only lookup cache for Delivery orders or explicit Address lines
+        if ((!completeAddress || completeAddress.endsWith('Go')) && (isDeliveryOrder || rawAddrMatch)) {
           const lookedUp = lookupCustomerAddress(customerPhone, rawAddrText);
           if (lookedUp) {
             completeAddress = lookedUp;
@@ -2911,13 +3391,16 @@ async function pollPrintJobs() {
         }
 
         if (completeAddress) {
-          console.log(`   📍 Customer Address: ${completeAddress}`);
-          rememberCustomerAddress(customerPhone, completeAddress);
+          console.log(`[INFO] Customer Address: ${completeAddress}`);
+          if (customerPhone && (isDeliveryOrder || rawAddrMatch)) {
+            rememberCustomerAddress(customerPhone, completeAddress);
+          }
           content = injectCompleteAddress(content, completeAddress);
         }
 
         const jobType = (job && job.job_type) ? String(job.job_type).toLowerCase().trim() : '';
         const isKitchenTicket = jobType === 'kot' || jobType === 'kitchen' || isKOT(content);
+        console.log(`[INFO] Job ${job.job_id} detected as ${isKitchenTicket ? 'KOT' : 'BILL'} (server_type: ${job.job_type || 'unknown'})`);
 
         // Resolve primary target printer (POS specified, KOT, Bill, Bar, Delivery, etc.)
         const resolved = resolvePrinterForJob(job, content, contentData);
@@ -2925,23 +3408,48 @@ async function pollPrintJobs() {
 
         // Determine target printers for this job
         const targetPrinters = [];
+        const addedTargets = new Set();
+        const addTarget = (name, role) => {
+          const clean = (name || '').trim();
+          if (!clean) return;
+          const k = clean.toLowerCase();
+          if (addedTargets.has(k)) return;
+          addedTargets.add(k);
+          targetPrinters.push({ printerName: clean, role });
+        };
+
         if (primaryPrinter) {
-          targetPrinters.push({ printerName: primaryPrinter, role: resolved.role });
+          addTarget(primaryPrinter, resolved.role);
         }
-        if (isKitchenTicket && config.kot_print_to_both === true && config.bill_printer_name) {
-          const billP = config.bill_printer_name.trim();
-          if (billP && billP.toLowerCase() !== (primaryPrinter || '').trim().toLowerCase()) {
-            targetPrinters.push({ printerName: billP, role: 'Counter / Bill Printer (KOT)' });
+        // When printing KOT to both printers, ALWAYS ensure BOTH Kitchen Printer and Bill Printer receive it
+        // (even if the server tagged the job with a Bill device name or alias)
+        if (isKitchenTicket && config.kot_print_to_both === true) {
+          if (config.kot_printer_name) {
+            addTarget(config.kot_printer_name, 'Kitchen (KOT) Printer');
+          }
+          if (config.bill_printer_name) {
+            addTarget(config.bill_printer_name, 'Counter / Bill Printer (KOT)');
           }
         }
+        if (targetPrinters.length === 0) {
+          addTarget(config.printer_name || 'default', isKitchenTicket ? 'Kitchen (KOT) Printer' : 'Billing Printer');
+        }
 
+        // Build optional order metadata key so two rapid Pickup KOTs with identical items are NOT dropped
+        const orderMetaKey = [
+          (contentData && (contentData.order_id || contentData.token_number || contentData.kot_number || contentData.timestamp)) || '',
+          (job && (job.order_id || job.created_at)) || ''
+        ].filter(Boolean).join('|');
+
+        let skippedAsDuplicateCount = 0;
         const results = await Promise.all(targetPrinters.map(async (target) => {
           const targetPrinterName = target.printerName;
-          console.log(`   🖨️  Routing to ${target.role}: ${targetPrinterName || '(Windows Default)'}`);
+          console.log(`[INFO] Routing to ${target.role}: ${targetPrinterName || '(Windows Default)'}`);
 
           // Check for rapid identical duplicate on THIS specific printer
-          if (isDuplicateContent(content, targetPrinterName, job.job_id)) {
-            console.log(`   ⚠️ Duplicate print request detected within 5s for ${targetPrinterName || 'default'} (${job.job_type || 'print'}). Skipping physical print.`);
+          if (isDuplicateContent(content, targetPrinterName, job.job_id, orderMetaKey)) {
+            skippedAsDuplicateCount++;
+            console.log(`[WARN] Duplicate print request detected within 5s for ${targetPrinterName || 'default'} (Job: ${job.job_id}, type: ${job.job_type || 'print'}). Skipping physical print.`);
             return false;
           }
 
@@ -2951,14 +3459,28 @@ async function pollPrintJobs() {
         const anySuccess = results.some(Boolean);
 
         if (anySuccess) {
+          failedJobRetries.delete(job.job_id);
           // Immediately mark completed on server in background without blocking
           markJobCompleted(job.job_id).catch(() => {});
-        } else {
-          // Mark as failed if none succeeded and not already completed
+        } else if (skippedAsDuplicateCount === targetPrinters.length && targetPrinters.length > 0) {
+          // Intentionally debounced duplicate: complete on server so it does not loop
+          failedJobRetries.delete(job.job_id);
           markJobCompleted(job.job_id).catch(() => {});
+        } else {
+          // Real print failure: retry up to 3 times before reporting failed on server
+          const retries = (failedJobRetries.get(job.job_id) || 0) + 1;
+          failedJobRetries.set(job.job_id, retries);
+          if (retries < 3) {
+            console.warn(`[WARN] Job ${job.job_id} failed on all target printers (attempt ${retries}/3). Will retry on next poll.`);
+            processedJobIds.delete(job.job_id);
+          } else {
+            console.error(`[ERROR] Job ${job.job_id} failed after ${retries} attempts. Marking as failed on server.`);
+            failedJobRetries.delete(job.job_id);
+            markJobFailed(job.job_id, 'Print failed on all target printers').catch(() => {});
+          }
         }
       } catch (error) {
-        console.error(`   ❌ Error processing job ${job.job_id}: ${error.message}`);
+        console.error(`[ERROR] Error processing job ${job.job_id}: ${error.message}`);
         markJobFailed(job.job_id, error.message).catch(() => {});
         processedJobIds.delete(job.job_id);
       }
@@ -2983,21 +3505,23 @@ async function start() {
   const pollingInterval = Math.min(config.polling_interval || 150, 150);
 
   console.log(`[INFO] Printer Bridge Started`);
-  console.log(`✅ Print worker started (PID: ${process.pid})`);
-  console.log(`Polling interval: ${pollingInterval}ms (Ultra-Fast Mode)`);
+  console.log(`[INFO] Print worker started (PID: ${process.pid})`);
+  console.log(`[INFO] Polling interval: ${pollingInterval}ms (Ultra-Fast Mode)`);
 
   console.log(`[INFO] Configured Printers:`);
-  console.log(`   - Default Printer: ${config.printer_name || '(Windows Default)'}`);
-  if (config.bill_printer_name) console.log(`   - Bill Printer:    ${config.bill_printer_name}`);
-  if (config.kot_printer_name)  console.log(`   - KOT Printer:     ${config.kot_printer_name}`);
-  if (config.bar_printer_name)  console.log(`   - Bar Printer:     ${config.bar_printer_name}`);
-  if (config.delivery_printer_name) console.log(`   - Delivery Printer:${config.delivery_printer_name}`);
+  console.log(`[INFO]   - Default Printer: ${config.printer_name || '(Windows Default)'}`);
+  if (config.bill_printer_name) console.log(`[INFO]   - Bill Printer: ${config.bill_printer_name}`);
+  if (config.kot_printer_name)  console.log(`[INFO]   - KOT Printer: ${config.kot_printer_name}`);
+  if (config.bar_printer_name)  console.log(`[INFO]   - Bar Printer: ${config.bar_printer_name}`);
+  if (config.delivery_printer_name) console.log(`[INFO]   - Delivery Printer: ${config.delivery_printer_name}`);
   if (config.printers && typeof config.printers === 'object') {
     for (const [key, val] of Object.entries(config.printers)) {
-      console.log(`   - Printer [${key}]: ${val}`);
+      console.log(`[INFO]   - Printer [${key}]: ${val}`);
     }
   }
-  console.log();
+
+  // Pre-warm persistent PowerShell print daemons in background (never blocks polling)
+  prewarmPrintDaemons();
 
   // Initial poll
   await pollPrintJobs();
@@ -3009,15 +3533,19 @@ async function start() {
 // Handle graceful shutdown
 function cleanupAndExit() {
   console.log('[INFO] Printer Bridge Stopped');
+  shutdownPrintDaemons(false);
   releaseLock();
   process.exit(0);
 }
 
 process.on('SIGINT', cleanupAndExit);
 process.on('SIGTERM', cleanupAndExit);
-process.on('exit', releaseLock);
+process.on('exit', () => {
+  shutdownPrintDaemons(true);
+  releaseLock();
+});
 
-export { formatKOT, formatBill, formatReceipt, wrapText, resolvePrinterForJob, isDuplicateContent, isKOT, extractServiceChargeInfo, formatTableDisplay, getNonDineInOrderType };
+export { formatKOT, formatBill, formatReceipt, wrapText, resolvePrinterForJob, isDuplicateContent, isKOT, extractServiceChargeInfo, formatTableDisplay, getNonDineInOrderType, extractJobLogDetails };
 
 const isMain = process.argv[1] && (process.argv[1].endsWith('print-worker-restaurant.js') || process.argv[1].endsWith('print-worker-restaurant'));
 if (isMain) {

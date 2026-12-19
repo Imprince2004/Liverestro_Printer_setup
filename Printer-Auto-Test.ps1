@@ -21,10 +21,19 @@
     Creates or updates the approved SHA256 baseline in Testing\Baseline\baseline-hashes.json.
     Requires explicit confirmation if a baseline already exists.
 
+.PARAMETER AutoFix
+    Automatically repairs safe, deterministic issues (missing UTF-8 BOM on raw-print.ps1,
+    out-of-sync packaging/printerSetting copies, and stale/missing PrinterBridgeSetup.exe)
+    and re-verifies up to MaxRetries times.
+
+.PARAMETER MaxRetries
+    Maximum number of AutoFix + re-check attempts (default: 3).
+
 .EXAMPLE
     .\Printer-Auto-Test.ps1
     .\Printer-Auto-Test.ps1 -Full
     .\Printer-Auto-Test.ps1 -Regression
+    .\Printer-Auto-Test.ps1 -Regression -AutoFix
     .\Printer-Auto-Test.ps1 -Build
     .\Printer-Auto-Test.ps1 -InitializeBaseline
 #>
@@ -34,7 +43,9 @@ param(
     [switch]$Full,
     [switch]$Regression,
     [switch]$Build,
-    [switch]$InitializeBaseline
+    [switch]$InitializeBaseline,
+    [switch]$AutoFix,
+    [int]$MaxRetries = 3
 )
 
 $ErrorActionPreference = "Stop"
@@ -220,6 +231,94 @@ foreach ($rf in $requiredFiles) {
         }
     } else {
         Add-TestResult "Dependencies" "Required File: $rf" "FAIL" "Missing file" "Restore $rf"
+    }
+}
+
+# ==============================================================================
+# 1B. OPTIONAL AUTO-FIX & RE-CHECK LOOP (Safe, Deterministic Repairs Only)
+# ==============================================================================
+function Test-HasUtf8Bom {
+    param([string]$FilePath)
+    if (-not (Test-Path $FilePath)) { return $false }
+    $b = [System.IO.File]::ReadAllBytes($FilePath)
+    return ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF)
+}
+
+function Get-ExeFreshnessIssues {
+    $issues = @()
+    $exePath = Join-Path $ProjectRoot "PrinterBridgeSetup.exe"
+    if (-not (Test-Path $exePath)) {
+        return @("PrinterBridgeSetup.exe is missing")
+    }
+    $exeTime = (Get-Item $exePath).LastWriteTimeUtc
+    $sources = @(
+        "raw-print.ps1",
+        "print-worker-restaurant.js",
+        "packaging\PrinterBridgeService.cs",
+        "packaging\PrinterBridgeSetup.cs",
+        "packaging\Uninstall.cs"
+    )
+    foreach ($s in $sources) {
+        $sp = Join-Path $ProjectRoot $s
+        if ((Test-Path $sp) -and ((Get-Item $sp).LastWriteTimeUtc -gt $exeTime)) {
+            $issues += "$s is newer than PrinterBridgeSetup.exe"
+        }
+    }
+    return $issues
+}
+
+if ($AutoFix) {
+    Write-Log "Running Auto-Fix & Re-Check loop (MaxRetries=$MaxRetries)..." "INFO"
+    for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
+        $fixedAny = $false
+
+        # Fix 1: Restore UTF-8 BOM on root raw-print.ps1 if stripped
+        $rootPs1 = Join-Path $ProjectRoot "raw-print.ps1"
+        if ((Test-Path $rootPs1) -and -not (Test-HasUtf8Bom $rootPs1)) {
+            Write-Log "[AutoFix #$attempt] Restoring UTF-8 BOM on raw-print.ps1..." "WARNING"
+            $text = [System.IO.File]::ReadAllText($rootPs1, [System.Text.UTF8Encoding]::new($false))
+            [System.IO.File]::WriteAllText($rootPs1, $text, [System.Text.UTF8Encoding]::new($true))
+            $fixedAny = $true
+        }
+
+        # Fix 2: Sync root raw-print.ps1 and print-worker-restaurant.js to packaging\ and printerSetting\
+        foreach ($name in @("raw-print.ps1", "print-worker-restaurant.js")) {
+            $src = Join-Path $ProjectRoot $name
+            if (-not (Test-Path $src)) { continue }
+            $srcHash = (Get-FileHash -Path $src -Algorithm SHA256).Hash
+            foreach ($sub in @("packaging", "printerSetting")) {
+                $dstDir = Join-Path $ProjectRoot $sub
+                if (-not (Test-Path $dstDir)) { continue }
+                $dst = Join-Path $dstDir $name
+                $dstHash = if (Test-Path $dst) { (Get-FileHash -Path $dst -Algorithm SHA256).Hash } else { "" }
+                if ($dstHash -ne $srcHash) {
+                    Write-Log "[AutoFix #$attempt] Syncing $name -> $sub\$name..." "WARNING"
+                    Copy-Item -Force $src $dst
+                    $fixedAny = $true
+                }
+            }
+        }
+
+        # Fix 3: Rebuild PrinterBridgeSetup.exe if missing or stale
+        $staleIssues = Get-ExeFreshnessIssues
+        if ($staleIssues.Count -gt 0) {
+            $buildScript = Join-Path $ProjectRoot "packaging\build-installer.ps1"
+            if (Test-Path $buildScript) {
+                Write-Log "[AutoFix #$attempt] Rebuilding PrinterBridgeSetup.exe ($($staleIssues -join '; '))..." "WARNING"
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $buildScript | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    Write-Log "[AutoFix #$attempt] Rebuild succeeded." "PASS"
+                    $fixedAny = $true
+                } else {
+                    Write-Log "[AutoFix #$attempt] Rebuild failed (exit code $LASTEXITCODE)." "FAIL"
+                }
+            }
+        }
+
+        if (-not $fixedAny) {
+            Write-Log "[AutoFix] All safe auto-fixable checks are clean after attempt #$attempt." "PASS"
+            break
+        }
     }
 }
 
@@ -567,6 +666,166 @@ console.log('Dual-printer regression tests passed');
         }
     } catch {
         Add-TestResult "Dual-Printer Routing" "Dual-Printer Mandatory Suite" "FAIL" $_.Exception.Message "Check resolvePrinterForJob in print-worker-restaurant.js"
+    }
+
+    # ==========================================================================
+    # 5B. FULL FEATURE, SYNC, BOM, LOGGING, DAEMON & EXE FRESHNESS CHECKS
+    # ==========================================================================
+    Write-Log "Running Suite 5B: Sync, BOM, Clean Logging, Pickup KOT, Daemon & EXE Checks..." "INFO"
+
+    # 1. UTF-8 BOM check on all raw-print.ps1 copies
+    $ps1Copies = @("raw-print.ps1", "packaging\raw-print.ps1", "printerSetting\raw-print.ps1") | Where-Object { Test-Path (Join-Path $ProjectRoot $_) }
+    $missingBom = @($ps1Copies | Where-Object { -not (Test-HasUtf8Bom (Join-Path $ProjectRoot $_)) })
+    if ($missingBom.Count -eq 0 -and $ps1Copies.Count -gt 0) {
+        Add-TestResult "Integrity" "UTF-8 BOM (raw-print.ps1 copies)" "PASS" "All $($ps1Copies.Count) copies have UTF-8 BOM"
+    } else {
+        Add-TestResult "Integrity" "UTF-8 BOM (raw-print.ps1 copies)" "FAIL" "Missing BOM: $($missingBom -join ', ')" "Run with -AutoFix to restore UTF-8 BOM"
+    }
+
+    # 2. Sync hash check across root, packaging\, and printerSetting\
+    $syncMismatches = @()
+    foreach ($name in @("raw-print.ps1", "print-worker-restaurant.js")) {
+        $src = Join-Path $ProjectRoot $name
+        if (-not (Test-Path $src)) { continue }
+        $srcHash = (Get-FileHash -Path $src -Algorithm SHA256).Hash
+        foreach ($sub in @("packaging", "printerSetting")) {
+            $dst = Join-Path (Join-Path $ProjectRoot $sub) $name
+            if (-not (Test-Path $dst)) { continue }
+            $dstHash = (Get-FileHash -Path $dst -Algorithm SHA256).Hash
+            if ($dstHash -ne $srcHash) {
+                $syncMismatches += "$sub\$name"
+            }
+        }
+    }
+    if ($syncMismatches.Count -eq 0) {
+        Add-TestResult "Integrity" "Source Sync (root / packaging / printerSetting)" "PASS" "All SHA-256 hashes match"
+    } else {
+        Add-TestResult "Integrity" "Source Sync (root / packaging / printerSetting)" "FAIL" "Out of sync: $($syncMismatches -join ', ')" "Run with -AutoFix to sync copies"
+    }
+
+    # 3. Node.js syntax check on print-worker-restaurant.js
+    $workerPath = Join-Path $ProjectRoot "print-worker-restaurant.js"
+    $syntaxOut = & node --check $workerPath 2>&1
+    if ($LASTEXITCODE -eq 0) {
+        Add-TestResult "Syntax" "Node Syntax Check (print-worker-restaurant.js)" "PASS" "Zero syntax errors"
+    } else {
+        Add-TestResult "Syntax" "Node Syntax Check (print-worker-restaurant.js)" "FAIL" "$($syntaxOut -join ' ')" "Fix syntax error in print-worker-restaurant.js"
+    }
+
+    # 4. Clean ASCII log check (worker + service)
+    $workerLines = Get-Content -Path $workerPath -Encoding UTF8
+    $nonAsciiLogLines = @()
+    for ($li = 0; $li -lt $workerLines.Count; $li++) {
+        $t = $workerLines[$li].Trim()
+        if (-not $t.StartsWith("//") -and $t -match 'console\.(log|warn|error|info)' -and $t -match '[^\x00-\x7F]') {
+            $nonAsciiLogLines += ($li + 1)
+        }
+    }
+    $svcCsPath = Join-Path $ProjectRoot "packaging\PrinterBridgeService.cs"
+    $svcCsText = if (Test-Path $svcCsPath) { Get-Content -Path $svcCsPath -Raw -Encoding UTF8 } else { "" }
+    $svcUtf8Ok = ($svcCsText -match 'StandardOutputEncoding\s*=\s*Encoding\.UTF8') -and ($svcCsText -match 'StandardErrorEncoding\s*=\s*Encoding\.UTF8') -and ($svcCsText -match '\[\^\\x20-\\x7E\]')
+    if ($nonAsciiLogLines.Count -eq 0 -and $svcUtf8Ok) {
+        Add-TestResult "Logging" "Clean ASCII Logs & UTF-8 Service Encoding" "PASS" "0 non-ASCII console lines; service UTF-8 sanitizer active"
+    } else {
+        Add-TestResult "Logging" "Clean ASCII Logs & UTF-8 Service Encoding" "FAIL" "Non-ASCII lines: $($nonAsciiLogLines -join ','); ServiceUTF8=$svcUtf8Ok" "Remove emojis/box chars from console.* and enforce UTF-8 in PrinterBridgeService.cs"
+    }
+
+    # 5. Pickup KOT, Retry, Dual-Both & Log Details tests
+    $pickupLogScript = Join-Path $TestingDir "run-pickup-and-log-tests.mjs"
+    $pickupLogCode = @"
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { isKOT, isDuplicateContent, formatBill, formatKOT, extractJobLogDetails } from '../print-worker-restaurant.js';
+
+// Pickup KOT detection
+const pickupKot = 'PICKUP\nToken #5\n----------------\nItem Qty\n----------------\n1 x Bhaji Pav\n1 x Pulav\n----------------';
+assert.equal(isKOT(pickupKot), true, 'Token-only Pickup KOT must be detected as KOT');
+const pickupBill = 'Prince Bhaji Pav\nBill: 451\nOrder #5\nPickup\nItem Qty Price Amount\nBhaji Pav 1 150.00 150.00\nGrand Total: 150.00';
+assert.equal(isKOT(pickupBill), false, 'Pickup Bill with Grand Total must remain BILL');
+
+// Dedupe with order metadata
+assert.equal(isDuplicateContent(pickupKot, 'RETSOL RTP82', 1001, 'ord-1|t1'), false);
+assert.equal(isDuplicateContent(pickupKot, 'RETSOL RTP82', 1002, 'ord-2|t2'), false);
+assert.equal(isDuplicateContent('DUP_ONLY_CHECK', 'RETSOL RTP82', 2001, ''), false);
+assert.equal(isDuplicateContent('DUP_ONLY_CHECK', 'RETSOL RTP82', 2002, ''), true);
+
+// Structured log details (clean ASCII + RawTable + totals)
+const rawBill = 'PRINCE\nDate: 17/12/26 17:31\nBill: 25\nTable: Non AC/Non AC - Table\n---\nItem Qty Price Amount\n---\nBhaji Pav 1 150.00 150.00\n---\nTot Qty: 1\nGrand Total 150.00';
+const fmtBill = formatBill(rawBill, 46, {}, { job_id: 9001, job_type: 'bill' });
+const billDetails = extractJobLogDetails(rawBill, fmtBill, false, {}, { job_id: 9001 });
+assert(billDetails.includes('Bill: 25'), 'Log details must include Bill number');
+assert(billDetails.includes('RawTable: Non AC/Non AC - Table'), 'Log details must include RawTable when server text differs');
+assert(billDetails.includes('Total: 150.00'), 'Log details must include Grand Total');
+assert(!/[^\x20-\x7E]/.test(billDetails), 'Log details must be pure ASCII');
+
+const kotFmt = formatKOT('KITCHEN ORDER\nKOT #12\nDate: 19/12/26 12:50\nTable: Non AC / Table - 4\n---\nItem Qty\n---\n2 x Bhaji Pav\n1 x Pulav\n- Less spicy\n---\nTotal Qty: 3', 46);
+const kotDetails = extractJobLogDetails('', kotFmt, true, {}, { job_id: 9002 });
+assert(kotDetails.includes('KOT: 12'), 'Log details must include KOT number');
+assert(kotDetails.includes('Table: Non AC / Table - 4'), 'Log details must include KOT table');
+assert(kotDetails.includes('Items: 2'), 'Log details must count items without modifiers');
+
+// Source guards: retry logic, kot_print_to_both safety, ==== separator, daemon mode
+const src = fs.readFileSync(new URL('../print-worker-restaurant.js', import.meta.url), 'utf8');
+assert(src.includes('failedJobRetries') && src.includes('markJobFailed(job.job_id'), 'Worker must retry failed jobs and call markJobFailed');
+assert(src.includes('=================================================='), 'Worker must log ==== separators between jobs');
+assert(src.includes('sendPrintJobToDaemon'), 'Worker must use persistent daemon mode');
+assert(src.includes('tempFileSeq'), 'Worker must avoid same-ms temp file collisions');
+console.log('Pickup KOT, log details, and daemon source checks passed');
+"@
+    Set-Content -Path $pickupLogScript -Value $pickupLogCode -Encoding UTF8
+    try {
+        $out = & node $pickupLogScript 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Add-TestResult "Regression" "Pickup KOT, Dedupe, Retry & Log Details" "PASS" "All assertions & source guards passed"
+        } else {
+            Add-TestResult "Regression" "Pickup KOT, Dedupe, Retry & Log Details" "FAIL" "Exit code ${LASTEXITCODE}: $($out -join ' ')" "Check print-worker-restaurant.js"
+        }
+    } catch {
+        Add-TestResult "Regression" "Pickup KOT, Dedupe, Retry & Log Details" "FAIL" $_.Exception.Message "Check print-worker-restaurant.js"
+    }
+
+    # 6. Live raw-print.ps1 -Daemon IPC smoke test (no paper printed)
+    try {
+        $ps1Full = Join-Path $ProjectRoot "raw-print.ps1"
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = "powershell.exe"
+        $psi.Arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ps1Full`" -Daemon"
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $swD = [System.Diagnostics.Stopwatch]::StartNew()
+        $dp = [System.Diagnostics.Process]::Start($psi)
+        $readyLine = $dp.StandardOutput.ReadLine()
+        $readyMs = $swD.ElapsedMilliseconds
+        $dp.StandardInput.WriteLine('{"ping":true}')
+        $dp.StandardInput.Flush()
+        $pongLine = $dp.StandardOutput.ReadLine()
+        $dp.StandardInput.WriteLine('{"id":1,"filePath":"C:\\__qa_nonexistent__.txt","printerName":"","autoCut":false,"isKOT":false}')
+        $dp.StandardInput.Flush()
+        $errLine = $dp.StandardOutput.ReadLine()
+        $dp.StandardInput.WriteLine('{"shutdown":true}')
+        $dp.StandardInput.Flush()
+        $exited = $dp.WaitForExit(5000)
+        if (-not $exited) { try { $dp.Kill() } catch {} }
+        $daemonOk = ($readyLine -match '"ready"\s*:\s*true') -and ($pongLine -match '"pong"\s*:\s*true') -and ($errLine -match '"ok"\s*:\s*false') -and $exited
+        if ($daemonOk) {
+            Add-TestResult "Daemon" "raw-print.ps1 -Daemon IPC Smoke Test" "PASS" "ready=${readyMs}ms, ping/error/shutdown clean"
+        } else {
+            Add-TestResult "Daemon" "raw-print.ps1 -Daemon IPC Smoke Test" "FAIL" "ready=$readyLine | pong=$pongLine | err=$errLine | exited=$exited" "Check -Daemon loop in raw-print.ps1"
+        }
+    } catch {
+        Add-TestResult "Daemon" "raw-print.ps1 -Daemon IPC Smoke Test" "FAIL" $_.Exception.Message "Check raw-print.ps1 -Daemon"
+    }
+
+    # 7. PrinterBridgeSetup.exe freshness check
+    $freshIssues = Get-ExeFreshnessIssues
+    if ($freshIssues.Count -eq 0) {
+        $exeInfo = Get-Item (Join-Path $ProjectRoot "PrinterBridgeSetup.exe")
+        Add-TestResult "Build Freshness" "PrinterBridgeSetup.exe Up-to-Date" "PASS" "Size=$($exeInfo.Length) bytes | Built=$($exeInfo.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))"
+    } else {
+        Add-TestResult "Build Freshness" "PrinterBridgeSetup.exe Up-to-Date" "FAIL" ($freshIssues -join "; ") "Run with -AutoFix to rebuild PrinterBridgeSetup.exe"
     }
 }
 

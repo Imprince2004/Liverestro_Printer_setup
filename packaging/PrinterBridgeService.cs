@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.ServiceProcess;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 [assembly: AssemblyTitle("Printer Bridge Service")]
@@ -108,6 +110,8 @@ public class PrinterBridgeService : ServiceBase
             psi.UseShellExecute = false;
             psi.RedirectStandardOutput = true;
             psi.RedirectStandardError = true;
+            psi.StandardOutputEncoding = Encoding.UTF8;
+            psi.StandardErrorEncoding = Encoding.UTF8;
 
             nodeProcess = new Process();
             nodeProcess.StartInfo = psi;
@@ -115,28 +119,49 @@ public class PrinterBridgeService : ServiceBase
 
             nodeProcess.OutputDataReceived += (sender, args) =>
             {
-                if (!string.IsNullOrEmpty(args.Data))
+                if (!string.IsNullOrWhiteSpace(args.Data))
                 {
-                    if (args.Data.Contains("[INFO]"))
+                    string line = args.Data.Trim();
+                    if (line.StartsWith("[INFO]"))
                     {
-                        Log("INFO", args.Data.Replace("[INFO]", "").Trim());
+                        Log("INFO", line.Substring(6).Trim());
                     }
-                    else if (args.Data.Contains("[ERROR]"))
+                    else if (line.StartsWith("[WARN]"))
                     {
-                        Log("ERROR", args.Data.Replace("[ERROR]", "").Trim());
+                        Log("WARN", line.Substring(6).Trim());
+                    }
+                    else if (line.StartsWith("[WARNING]"))
+                    {
+                        Log("WARN", line.Substring(9).Trim());
+                    }
+                    else if (line.StartsWith("[ERROR]"))
+                    {
+                        Log("ERROR", line.Substring(7).Trim());
                     }
                     else
                     {
-                        Log("INFO", args.Data);
+                        Log("INFO", line);
                     }
                 }
             };
 
             nodeProcess.ErrorDataReceived += (sender, args) =>
             {
-                if (!string.IsNullOrEmpty(args.Data))
+                if (!string.IsNullOrWhiteSpace(args.Data))
                 {
-                    Log("ERROR", args.Data);
+                    string line = args.Data.Trim();
+                    if (line.StartsWith("[ERROR]"))
+                    {
+                        Log("ERROR", line.Substring(7).Trim());
+                    }
+                    else if (line.StartsWith("[WARN]"))
+                    {
+                        Log("WARN", line.Substring(6).Trim());
+                    }
+                    else
+                    {
+                        Log("ERROR", line);
+                    }
                 }
             };
 
@@ -294,13 +319,17 @@ public class PrinterBridgeService : ServiceBase
 
     private static string SanitizeLog(string message)
     {
-        if (string.IsNullOrEmpty(message)) return message;
+        if (string.IsNullOrEmpty(message)) return string.Empty;
         try
         {
-            if (configToken != null)
+            if (!string.IsNullOrEmpty(configToken))
             {
                 message = message.Replace(configToken, "[REDACTED_TOKEN]");
             }
+            // Strip ANSI escape codes and any non-printable / non-ASCII garbage characters
+            message = Regex.Replace(message, @"\x1B\[[0-9;]*[A-Za-z]", string.Empty);
+            message = Regex.Replace(message, @"[^\x20-\x7E]", string.Empty);
+            message = Regex.Replace(message, @" {2,}", " ").Trim();
         }
         catch {}
         return message;
@@ -310,6 +339,9 @@ public class PrinterBridgeService : ServiceBase
     {
         try
         {
+            string sanitized = SanitizeLog(message);
+            if (string.IsNullOrEmpty(sanitized)) return;
+
             string logsDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "logs");
             if (!Directory.Exists(logsDir))
             {
@@ -317,11 +349,10 @@ public class PrinterBridgeService : ServiceBase
             }
             string logPath = Path.Combine(logsDir, "bridge.log");
             string timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-            string sanitized = SanitizeLog(message);
             
             lock (LogLock)
             {
-                File.AppendAllText(logPath, string.Format("[{0}] [{1}] {2}\r\n", timestamp, level.ToUpper(), sanitized));
+                File.AppendAllText(logPath, string.Format("[{0}] [{1}] {2}\r\n", timestamp, level.ToUpper(), sanitized), new UTF8Encoding(false));
             }
         }
         catch {}
