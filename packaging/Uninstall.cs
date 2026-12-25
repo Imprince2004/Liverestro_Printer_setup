@@ -152,13 +152,11 @@ public class Uninstall
                     if (string.Compare(file, selfPath, StringComparison.OrdinalIgnoreCase) == 0)
                         continue;
 
-                    bool deleted = false;
                     for (int attempt = 0; attempt < 10; attempt++)
                     {
                         try
                         {
                             File.Delete(file);
-                            deleted = true;
                             break;
                         }
                         catch (IOException)

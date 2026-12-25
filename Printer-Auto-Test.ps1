@@ -531,27 +531,63 @@ if ($Full -or $Build) {
 if ($Full -or $Regression) {
     Write-Log "Running Suite 5: Regression Tests (Node.js Worker & Formatting)..." "INFO"
 
-    $nodeTests = @(
-        @{ Name = "Take Away & Delivery KOT Formatting"; File = "scratch\test-takeaway-delivery.mjs" },
-        @{ Name = "Zone & Table Name Formatting";        File = "scratch\test-full-fix.mjs" }
-    )
+    # Inline Take Away / Delivery KOT Formatting & Zone/Table Formatting Regression Tests (self-contained, no scratch/ dependency)
+    $tpdFormatScript = Join-Path $TestingDir "run-takeaway-delivery-tests.mjs"
+    $tpdFormatCode = @"
+import assert from 'node:assert/strict';
+import { formatKOT, formatBill, getNonDineInOrderType } from '../print-worker-restaurant.js';
 
-    foreach ($nt in $nodeTests) {
-        $testPath = Join-Path $ProjectRoot $nt.File
-        if (Test-Path $testPath) {
-            try {
-                $out = & node $testPath 2>&1
-                if ($LASTEXITCODE -eq 0) {
-                    Add-TestResult "Regression" $nt.Name "PASS" "All assertions passed"
-                } else {
-                    Add-TestResult "Regression" $nt.Name "FAIL" "Exit code $LASTEXITCODE" "Inspect $($nt.File) output"
-                }
-            } catch {
-                Add-TestResult "Regression" $nt.Name "FAIL" $_.Exception.Message "Check Node.js execution"
-            }
+const taKot = formatKOT('KITCHEN ORDER\nTake Away\nToken #5\n1x Bhaji Pav\n1x Pulav', 46);
+assert(taKot.includes('Take Away'), 'Take Away KOT must retain Take Away');
+assert(taKot.includes('Bhaji Pav'), 'Take Away KOT must retain item name');
+
+const delKot = formatKOT('KITCHEN ORDER\nDelivery\nToken #9\nPh: 9876543210\n2x Paneer Tikka', 46);
+assert(delKot.includes('Delivery'), 'Delivery KOT must retain Delivery');
+assert(delKot.includes('Paneer Tikka'), 'Delivery KOT must retain item name');
+
+assert.equal(getNonDineInOrderType('Take Away'), 'Take Away');
+assert.equal(getNonDineInOrderType('Parcel'), 'Parcel');
+assert.equal(getNonDineInOrderType('Home Delivery'), 'Delivery');
+assert.equal(getNonDineInOrderType('Pickup'), 'Pickup');
+console.log('Take Away & Delivery KOT formatting tests passed');
+"@
+    Set-Content -Path $tpdFormatScript -Value $tpdFormatCode -Encoding UTF8
+    try {
+        $out = & node $tpdFormatScript 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Add-TestResult "Regression" "Take Away & Delivery KOT Formatting" "PASS" "All assertions passed"
         } else {
-            Add-TestResult "Regression" $nt.Name "SKIPPED" "Test file $($nt.File) not found"
+            Add-TestResult "Regression" "Take Away & Delivery KOT Formatting" "FAIL" "Exit code ${LASTEXITCODE}: $($out -join ' ')" "Check formatKOT/getNonDineInOrderType"
         }
+    } catch {
+        Add-TestResult "Regression" "Take Away & Delivery KOT Formatting" "FAIL" $_.Exception.Message
+    }
+
+    $zoneTableScript = Join-Path $TestingDir "run-zone-table-tests.mjs"
+    $zoneTableCode = @"
+import assert from 'node:assert/strict';
+import { formatTableDisplay, formatBill } from '../print-worker-restaurant.js';
+
+assert.equal(formatTableDisplay('Non AC', '4'), 'Non AC / Table - 4');
+assert.equal(formatTableDisplay('AC', '2'), 'AC / Table - 2');
+assert.equal(formatTableDisplay('Outdoor', '6'), 'Outdoor / Table - 6');
+
+const acBill = formatBill('Res\nTable: AC / Table - 2\nItem Qty Price Amount\nTea 1 20.00 20.00\nGrand Total 20.00', 46);
+assert(acBill.includes('Table: AC / Table - 2'), 'AC bill table format');
+const nonAcBill = formatBill('Res\nTable: Non AC / Table - 4\nItem Qty Price Amount\nTea 1 20.00 20.00\nGrand Total 20.00', 46);
+assert(nonAcBill.includes('Table: Non AC / Table - 4'), 'Non AC bill table format');
+console.log('Zone & Table formatting tests passed');
+"@
+    Set-Content -Path $zoneTableScript -Value $zoneTableCode -Encoding UTF8
+    try {
+        $out = & node $zoneTableScript 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Add-TestResult "Regression" "Zone & Table Name Formatting" "PASS" "All assertions passed"
+        } else {
+            Add-TestResult "Regression" "Zone & Table Name Formatting" "FAIL" "Exit code ${LASTEXITCODE}: $($out -join ' ')" "Check formatTableDisplay/formatBill"
+        }
+    } catch {
+        Add-TestResult "Regression" "Zone & Table Name Formatting" "FAIL" $_.Exception.Message
     }
 
     # Deterministic Discount & Printer Routing Regression Test
@@ -735,7 +771,7 @@ console.log('Dual-printer regression tests passed');
     $pickupLogCode = @"
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { isKOT, isDuplicateContent, formatBill, formatKOT, extractJobLogDetails } from '../print-worker-restaurant.js';
+import { isKOT, isDuplicateContent, formatBill, formatKOT, extractJobLogDetails, resolveTargetPrintersForJob } from '../print-worker-restaurant.js';
 
 // Pickup KOT detection
 const pickupKot = 'PICKUP\nToken #5\n----------------\nItem Qty\n----------------\n1 x Bhaji Pav\n1 x Pulav\n----------------';
@@ -770,7 +806,69 @@ assert(src.includes('failedJobRetries') && src.includes('markJobFailed(job.job_i
 assert(src.includes('=================================================='), 'Worker must log ==== separators between jobs');
 assert(src.includes('sendPrintJobToDaemon'), 'Worker must use persistent daemon mode');
 assert(src.includes('tempFileSeq'), 'Worker must avoid same-ms temp file collisions');
-console.log('Pickup KOT, log details, and daemon source checks passed');
+
+// Per-printer rule matrix: Counter (Bill + Dine-In KOT), Kitchen LAN (T/P/D KOT ONLY)
+const cfg3Printer = {
+  bill_printers: ['Counter Printer'],
+  kot_printers: ['Counter Printer'],
+  non_dine_in_kot_printers: ['Kitchen LAN']
+};
+const rDineBill = resolveTargetPrintersForJob({ job_type: 'bill' }, 'Res\nTable: Non AC / Table - 2\nGrand Total 100', {}, false, cfg3Printer);
+assert.deepEqual(rDineBill.targetPrinters.map(t => t.printerName), ['Counter Printer'], 'Dine-In Bill -> Counter');
+const rDineKot = resolveTargetPrintersForJob({ job_type: 'kot' }, 'KITCHEN ORDER\nTable: Non AC / Table - 2\n1x Tea', {}, true, cfg3Printer);
+assert.deepEqual(rDineKot.targetPrinters.map(t => t.printerName), ['Counter Printer'], 'Dine-In KOT -> Counter');
+
+for (const orderType of ['Take Away', 'Parcel', 'Delivery', 'Pickup']) {
+  const tpdKot = resolveTargetPrintersForJob({ job_type: 'kot' }, 'KITCHEN ORDER\n' + orderType + '\n1x Burger', {}, true, cfg3Printer);
+  assert.deepEqual(tpdKot.targetPrinters.map(t => t.printerName), ['Kitchen LAN'], orderType + ' KOT -> Kitchen LAN only');
+  const tpdBill = resolveTargetPrintersForJob({ job_type: 'bill' }, 'Res\nTable: ' + orderType + '\nGrand Total 150', {}, false, cfg3Printer);
+  assert.deepEqual(tpdBill.targetPrinters.map(t => t.printerName), ['Counter Printer'], orderType + ' Bill -> Counter only (never Kitchen LAN)');
+}
+
+// Toggle Dine-In KOT off on Counter
+const cfgNoDineKot = { bill_printers: ['Counter Printer'], kot_printers: [], non_dine_in_kot_printers: ['Kitchen LAN'] };
+assert.equal(resolveTargetPrintersForJob({ job_type: 'kot' }, 'KITCHEN ORDER\nTable: Hall / Table - 1\n1x Tea', {}, true, cfgNoDineKot).disabledByRule, true);
+assert.deepEqual(resolveTargetPrintersForJob({ job_type: 'bill' }, 'Res\nTable: Hall / Table - 1\nGrand Total 10', {}, false, cfgNoDineKot).targetPrinters.map(t => t.printerName), ['Counter Printer']);
+
+// Toggle Bill off on Counter
+const cfgNoBill = { bill_printers: [], kot_printers: ['Counter Printer'], non_dine_in_kot_printers: ['Kitchen LAN'] };
+assert.equal(resolveTargetPrintersForJob({ job_type: 'bill' }, 'Res\nTable: Hall / Table - 1\nGrand Total 10', {}, false, cfgNoBill).disabledByRule, true);
+assert.deepEqual(resolveTargetPrintersForJob({ job_type: 'kot' }, 'KITCHEN ORDER\nTable: Hall / Table - 1\n1x Tea', {}, true, cfgNoBill).targetPrinters.map(t => t.printerName), ['Counter Printer']);
+
+// Dine-In order with item named "Parcel Packing" must NOT falsely route as Parcel
+const rParcelItem = resolveTargetPrintersForJob({ job_type: 'kot' }, 'KITCHEN ORDER\nTable: Hall / Table - 3\n1x Parcel Packing', {}, true, cfg3Printer);
+assert.deepEqual(rParcelItem.targetPrinters.map(t => t.printerName), ['Counter Printer'], 'Dine-In item named Parcel Packing stays Dine-In');
+
+// Notes removed from Customer Bill ONLY; notes preserved on KOT; priced variant line kept on Bill
+const billWithNotes = 'Prince\nTable: Hall / Table - 2\n---\nItem Qty Price Amount\n---\nBhaji Pav\n - Oil     1  150.00  150.00\n - Less spicy\nNote: No onion\nRemark: Extra hot\n---\nTot Qty: 1\nGrand Total 150.00';
+const fmtBillNoNotes = formatBill(billWithNotes, 46);
+assert(!/Less spicy/i.test(fmtBillNoNotes), 'Bill must NOT print "- Less spicy" note');
+assert(!/No onion/i.test(fmtBillNoNotes), 'Bill must NOT print "Note: No onion"');
+assert(!/Extra hot/i.test(fmtBillNoNotes), 'Bill must NOT print "Remark: Extra hot"');
+assert(/Oil/i.test(fmtBillNoNotes) && /150\.00/.test(fmtBillNoNotes), 'Bill must keep priced variant line "- Oil 1 150.00 150.00"');
+
+const kotWithNotes = 'KITCHEN ORDER\nTable: Hall / Table - 2\n1x Bhaji Pav\n - Less spicy\nNote: No onion';
+const fmtKotWithNotes = formatKOT(kotWithNotes, 46);
+assert(/Less spicy/i.test(fmtKotWithNotes), 'KOT MUST keep "- Less spicy" note');
+assert(/No onion/i.test(fmtKotWithNotes), 'KOT MUST keep "No onion" note');
+
+// Delivery Bill: "Address on file" placeholder must become "Address: N/A"; real long address preserved
+const delBillPlaceholder = 'Prince\nTable: Delivery\nAddress: Address on file\n---\nItem Qty Price Amount\n---\nTea 1 20.00 20.00\nGrand Total 20.00';
+const fmtDelPlaceholder = formatBill(delBillPlaceholder, 46);
+assert(!/address on file/i.test(fmtDelPlaceholder), 'Delivery Bill must NOT print "Address on file"');
+assert(fmtDelPlaceholder.includes('Address: N/A'), 'Delivery Bill must print "Address: N/A" when address is placeholder/skipped');
+
+const delBillLongAddr = 'Prince\nTable: Delivery\nAddress: Flat 402, Shivalik Shilp Residency,\nNear SG Highway, Vastrapur, Ahmedabad - 380015\n---\nItem Qty Price Amount\n---\nTea 1 20.00 20.00\nGrand Total 20.00';
+const fmtDelLongAddr = formatBill(delBillLongAddr, 46);
+assert(fmtDelLongAddr.includes('380015') && fmtDelLongAddr.includes('Shivalik Shilp Residency'), 'Delivery Bill must preserve full long address');
+
+// Repeat KOT header: never prepend/keep "1X" on "KOT ORDER (R)"
+const rKot1 = formatKOT('KOT ORDER (R) 1\n1x Tea', 46);
+assert(rKot1.includes('KOT ORDER (R)') && !/1x\s*kot\s*order/i.test(rKot1), 'Repeat KOT must print KOT ORDER (R) without 1x');
+const rKot2 = formatKOT('1X KOT ORDER (R)\n1x Tea', 46);
+assert(rKot2.includes('KOT ORDER (R)') && !/1x\s*kot\s*order/i.test(rKot2), 'Repeat KOT must strip leading 1X from KOT ORDER (R)');
+
+console.log('Pickup KOT, log details, daemon, per-printer rule, note, delivery address, and repeat KOT header checks passed');
 "@
     Set-Content -Path $pickupLogScript -Value $pickupLogCode -Encoding UTF8
     try {
@@ -805,15 +903,23 @@ console.log('Pickup KOT, log details, and daemon source checks passed');
         $dp.StandardInput.WriteLine('{"id":1,"filePath":"C:\\__qa_nonexistent__.txt","printerName":"","autoCut":false,"isKOT":false}')
         $dp.StandardInput.Flush()
         $errLine = $dp.StandardOutput.ReadLine()
+        # Blank/separator-only content guard test (must abort without printing blank paper!)
+        $blankTmp = Join-Path $TestingDir "qa_blank_check.txt"
+        [System.IO.File]::WriteAllText($blankTmp, "   `r`n-----`r`n   ", [System.Text.UTF8Encoding]::new($true))
+        $blankReq = @{ id = 2; filePath = $blankTmp; printerName = ""; autoCut = $false; isKOT = $false } | ConvertTo-Json -Compress
+        $dp.StandardInput.WriteLine($blankReq)
+        $dp.StandardInput.Flush()
+        $blankLine = $dp.StandardOutput.ReadLine()
+        Remove-Item -Force -ErrorAction SilentlyContinue $blankTmp
         $dp.StandardInput.WriteLine('{"shutdown":true}')
         $dp.StandardInput.Flush()
         $exited = $dp.WaitForExit(5000)
         if (-not $exited) { try { $dp.Kill() } catch {} }
-        $daemonOk = ($readyLine -match '"ready"\s*:\s*true') -and ($pongLine -match '"pong"\s*:\s*true') -and ($errLine -match '"ok"\s*:\s*false') -and $exited
+        $daemonOk = ($readyLine -match '"ready"\s*:\s*true') -and ($pongLine -match '"pong"\s*:\s*true') -and ($errLine -match '"ok"\s*:\s*false') -and ($blankLine -match '"ok"\s*:\s*false' -and $blankLine -match 'blank') -and $exited
         if ($daemonOk) {
-            Add-TestResult "Daemon" "raw-print.ps1 -Daemon IPC Smoke Test" "PASS" "ready=${readyMs}ms, ping/error/shutdown clean"
+            Add-TestResult "Daemon" "raw-print.ps1 -Daemon IPC Smoke Test" "PASS" "ready=${readyMs}ms, ping/error/blank-guard/shutdown clean"
         } else {
-            Add-TestResult "Daemon" "raw-print.ps1 -Daemon IPC Smoke Test" "FAIL" "ready=$readyLine | pong=$pongLine | err=$errLine | exited=$exited" "Check -Daemon loop in raw-print.ps1"
+            Add-TestResult "Daemon" "raw-print.ps1 -Daemon IPC Smoke Test" "FAIL" "ready=$readyLine | pong=$pongLine | err=$errLine | blank=$blankLine | exited=$exited" "Check -Daemon loop and blank guard in raw-print.ps1"
         }
     } catch {
         Add-TestResult "Daemon" "raw-print.ps1 -Daemon IPC Smoke Test" "FAIL" $_.Exception.Message "Check raw-print.ps1 -Daemon"

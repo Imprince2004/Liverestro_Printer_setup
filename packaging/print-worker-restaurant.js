@@ -21,9 +21,9 @@ if (!fs.existsSync(configPath)) {
   console.error(`Please create print-worker-config.json with:`);
   console.error(`{
   "api_url": "https://pos.liverestro.com/api/v1",
-  "printer_token": "4a23b0d11095276bad815201026cc0d572e46497ec57a7a1a642e50030c25345",
-  "restaurant_id": 72,
-  "polling_interval": 5000
+  "printer_token": "<YOUR_PRINTER_TOKEN>",
+  "restaurant_id": 1,
+  "polling_interval": 300
 }`);
   process.exit(1);
 }
@@ -183,60 +183,6 @@ const api = axios.create({
 /**
  * Execute local print command
  */
-// async function printLocally(jobId, content) {
-//   try {
-//     // const tempFile = `/tmp/print_${Date.now()}.txt`;
-//     //changes made on 15-08-2025 - Prince
-//     const tempFile = path.join(os.tmpdir(), `print_${Date.now()}.txt`);
-
-//     // Clean Unicode characters so thermal printer prints clean lines and currency
-//     const cleanContent = sanitizeForThermalPrinter(content);
-
-//     fs.writeFileSync(tempFile, cleanContent, 'ascii');
-//     // fs.writeFileSync(tempFile, content, 'utf-8');
-
-//     console.log(`[INFO] Temp file: ${tempFile}`);
-
-//     // Detect platform and use appropriate printer command
-//     const platform = process.platform;
-//     let command;
-
-//     if (platform === 'darwin') {
-//       // macOS
-//       command = `/usr/bin/lpr "${tempFile}"`;
-//     } else if (platform === 'win32') {
-//       // Windows
-//       //command = `print "${tempFile}"`;
-
-//       // command = `powershell -Command "Start-Process -FilePath '${tempFile}' -Verb Print"`; 
-
-//       // command = `powershell -Command "Get-Content -Path '${tempFile}' -Raw | Out-Printer"`; // Changes made on 15-08-2026 - Prince
-
-//       // Windows: Send raw bytes directly to Rugtek thermal printer
-//       const scriptPath = path.join(path.resolve('.'), 'raw-print.ps1');
-//       const printerName = config.printer_name ? `-PrinterName "${config.printer_name}"` : '';
-//       command = `powershell -ExecutionPolicy Bypass -File "${scriptPath}" -FilePath "${tempFile}" ${printerName}`;
-
-
-//     } else {
-//       // Linux
-//       command = `lp "${tempFile}"`;
-//     }
-
-//     console.log(`   🖨️  Executing: ${command}`);
-//     execSync(command);
-//     console.log(`   ✅ Print command executed successfully`);
-
-//     // Cleanup
-//     setTimeout(() => {
-//       try {
-//         fs.unlinkSync(tempFile);
-//       } catch (e) { }
-//     }, 1000);
-
-//     return true;
-//   } catch (error) {
-//     console.error(`[ERROR] Print error: ${error.message}`);
 // Global Bridge Directory for cross-session storage
 const GLOBAL_BRIDGE_DIR = path.join(process.env.ALLUSERSPROFILE || process.env.ProgramData || 'C:\\ProgramData', 'PrinterBridge');
 try {
@@ -291,6 +237,13 @@ function lookupCustomerAddress(phone, addressText = '') {
   return null;
 }
 
+function isPlaceholderAddress(addr) {
+  if (!addr || typeof addr !== 'string') return true;
+  const s = addr.trim();
+  if (!s) return true;
+  return /^(?:address\s+on\s+file|on\s+file|no\s+address|not\s+provided|not\s+available|n\/?a|none|null|undefined|-+)$/i.test(s);
+}
+
 function isIpAddress(str) {
   if (!str || typeof str !== 'string') return false;
   const s = str.trim();
@@ -324,7 +277,7 @@ function extractCustomerAddress(contentData, job) {
       const part2 = (obj.address_line2 || obj.landmark || obj.area || obj.locality || '').trim();
       const part3 = (obj.city || obj.state || obj.pincode || obj.zip || '').trim();
       const combined = [part1, part2, part3].filter(p => p.length > 0 && !isIpAddress(p) && !p.includes('@') && !p.startsWith('http')).join(', ');
-      if (combined.length > 5 && !isIpAddress(combined)) {
+      if (combined.length > 5 && !isIpAddress(combined) && !isPlaceholderAddress(combined)) {
         foundAddresses.push(combined);
       }
     }
@@ -336,7 +289,7 @@ function extractCustomerAddress(contentData, job) {
         const trimmedVal = value.trim();
         const isIpKey = /^(?:ip|ip_address|ipaddress|mac_address|server_ip|printer_ip|host|url|uri)$/i.test(key.trim());
         if (!isIpKey && /(?:address|addr|location|street|locality|destination|area|colony|society|landmark|shipping|delivery|house|flat|plot|room|sector)/i.test(key)) {
-          if (!isIpAddress(trimmedVal) && !trimmedVal.includes('@') && !trimmedVal.startsWith('http') && trimmedVal.length > 3) {
+          if (!isIpAddress(trimmedVal) && !isPlaceholderAddress(trimmedVal) && !trimmedVal.includes('@') && !trimmedVal.startsWith('http') && trimmedVal.length > 3) {
             foundAddresses.push(trimmedVal);
           }
         }
@@ -724,14 +677,127 @@ async function sendPrintJobToDaemon(printerToUse, scriptPath, payload) {
   });
 }
 
+function detectNonDineInOrderType(content, contentData, job) {
+  const candidates = [];
+  if (job && job.job_type) candidates.push(String(job.job_type));
+  if (job && job.order_type) candidates.push(String(job.order_type));
+  if (contentData && typeof contentData === 'object') {
+    if (contentData.order_type) candidates.push(String(contentData.order_type));
+    if (contentData.type) candidates.push(String(contentData.type));
+    if (contentData.order && typeof contentData.order === 'object' && contentData.order.order_type) {
+      candidates.push(String(contentData.order.order_type));
+    }
+  }
+  for (const c of candidates) {
+    const t = getNonDineInOrderType(c);
+    if (t) return t;
+  }
+  if (typeof content === 'string') {
+    // Check explicit Table/Order Type/standalone header lines (avoid matching random item names)
+    const lines = content.split(/\r?\n/);
+    for (const line of lines) {
+      const tr = line.trim();
+      if (!tr) continue;
+      if (/^(?:order\s*type|type|table|zone)\s*[:.\-]\s*(.+)$/i.test(tr)) {
+        const t = getNonDineInOrderType(tr);
+        if (t) return t;
+      }
+      if (/^(?:take\s*away|takeaway|take\-away|parcel|delivery|home\s*delivery|pickup|pick\s*up|pick\-up)(?:\s*(?:order|kot|bill))?$/i.test(tr)) {
+        const t = getNonDineInOrderType(tr);
+        if (t) return t;
+      }
+    }
+  }
+  return null;
+}
+
+function resolveTargetPrintersForJob(job, content, contentData, isKitchenTicket, overrideConfig = null) {
+  const cfg = overrideConfig || config || {};
+  const targetPrinters = [];
+  const addedTargets = new Set();
+  const addTarget = (name, role) => {
+    const clean = (name || '').trim();
+    if (!clean) return;
+    const k = clean.toLowerCase();
+    if (addedTargets.has(k)) return;
+    addedTargets.add(k);
+    targetPrinters.push({ printerName: clean, role });
+  };
+
+  const hasExplicitRules = Array.isArray(cfg.bill_printers) || Array.isArray(cfg.kot_printers) || Array.isArray(cfg.non_dine_in_kot_printers);
+  const nonDineInType = detectNonDineInOrderType(content, contentData, job);
+
+  if (hasExplicitRules) {
+    const billPrinters = Array.isArray(cfg.bill_printers) ? cfg.bill_printers.filter(Boolean) : [];
+    const kotPrinters = Array.isArray(cfg.kot_printers) ? cfg.kot_printers.filter(Boolean) : [];
+    const tpdKotPrinters = Array.isArray(cfg.non_dine_in_kot_printers) ? cfg.non_dine_in_kot_printers.filter(Boolean) : [];
+
+    if (isKitchenTicket) {
+      if (nonDineInType) {
+        // Take Away / Parcel / Delivery / Pickup KOT -> ONLY printers enabled for T/P/D KOT
+        if (tpdKotPrinters.length > 0) {
+          for (const p of tpdKotPrinters) {
+            addTarget(p, `Kitchen (${nonDineInType} KOT) Printer`);
+          }
+          return { targetPrinters, disabledByRule: false, nonDineInType };
+        }
+        return { targetPrinters: [], disabledByRule: true, nonDineInType };
+      }
+      // Dine-In KOT -> ONLY printers enabled for Dine-In KOT
+      if (kotPrinters.length > 0) {
+        for (const p of kotPrinters) {
+          const isAlsoBill = billPrinters.some(b => String(b).trim().toLowerCase() === String(p).trim().toLowerCase());
+          addTarget(p, isAlsoBill ? 'Counter / Dine-In KOT Printer' : 'Kitchen (Dine-In KOT) Printer');
+        }
+        return { targetPrinters, disabledByRule: false, nonDineInType: null };
+      }
+      return { targetPrinters: [], disabledByRule: true, nonDineInType: null };
+    }
+
+    // ALL Bills (Dine-In + Take Away / Parcel / Delivery / Pickup) -> ONLY Bill printers
+    // NEVER send a Bill to a T/P/D KOT-only Kitchen printer!
+    if (billPrinters.length > 0) {
+      for (const p of billPrinters) {
+        addTarget(p, nonDineInType ? `Billing Printer (${nonDineInType})` : 'Billing Printer');
+      }
+      return { targetPrinters, disabledByRule: false, nonDineInType };
+    }
+    return { targetPrinters: [], disabledByRule: true, nonDineInType };
+  }
+
+  // Legacy config compatibility (configs without bill_printers / kot_printers / non_dine_in_kot_printers)
+  const resolved = resolvePrinterForJob(job, content, contentData);
+  const primaryPrinter = resolved.printerName;
+  if (primaryPrinter) {
+    addTarget(primaryPrinter, resolved.role);
+  }
+  if (isKitchenTicket && cfg.kot_print_to_both === true) {
+    if (cfg.kot_printer_name) {
+      addTarget(cfg.kot_printer_name, 'Kitchen (KOT) Printer');
+    }
+    if (cfg.bill_printer_name) {
+      addTarget(cfg.bill_printer_name, 'Counter / Bill Printer (KOT)');
+    }
+  }
+  if (targetPrinters.length === 0) {
+    addTarget(cfg.printer_name || 'default', isKitchenTicket ? 'Kitchen (KOT) Printer' : 'Billing Printer');
+  }
+  return { targetPrinters, disabledByRule: false, nonDineInType };
+}
+
 function prewarmPrintDaemons() {
   if (process.platform !== 'win32') return;
   const scriptPath = getPrintScriptPath();
   if (!fs.existsSync(scriptPath)) return;
 
   const candidates = [
+    ...(Array.isArray(config.bill_printers) ? config.bill_printers : []),
+    ...(Array.isArray(config.kot_printers) ? config.kot_printers : []),
+    ...(Array.isArray(config.non_dine_in_kot_printers) ? config.non_dine_in_kot_printers : []),
     config.bill_printer_name,
     config.kot_printer_name,
+    config.delivery_printer_name,
+    config.bar_printer_name,
     config.printer_name
   ].filter(Boolean);
 
@@ -906,6 +972,17 @@ function extractJobLogDetails(rawContent, formattedContent, isKitchenTicket, con
   return parts.join(' | ');
 }
 
+function hasPrintableContent(text) {
+  if (!text || typeof text !== 'string') return false;
+  // Strip BOM, whitespace, separator chars, and JSON empty wrappers
+  const stripped = text
+    .replace(/^\uFEFF/, '')
+    .replace(/[-=_*\u2500-\u257F\u2014\u2013\s]/g, '')
+    .replace(/^\{\s*\}$/, '')
+    .trim();
+  return stripped.length > 0;
+}
+
 let tempFileSeq = 0;
 
 async function printLocally(jobId, content, completeAddress = '', targetPrinter = '', contentData = null, job = null) {
@@ -924,6 +1001,12 @@ async function printLocally(jobId, content, completeAddress = '', targetPrinter 
 
     // 2. Format to full 46-column width (0 margin, edge-to-edge stretching for 80mm roll)
     cleanContent = formatReceipt(cleanContent, 46, contentData, job);
+
+    // Hard guard: NEVER create a temp file or send a blank/separator-only slip to the printer
+    if (!hasPrintableContent(cleanContent)) {
+      console.warn(`[WARN] Skipping blank ${ticketLabel} print (Job: ${jobId}, no printable content)`);
+      return false;
+    }
 
     // Log structured Bill/KOT details (clean ASCII, zero garbage)
     const detailSummary = extractJobLogDetails(rawSanitized, cleanContent, isKitchenTicket, contentData, job);
@@ -956,9 +1039,14 @@ async function printLocally(jobId, content, completeAddress = '', targetPrinter 
       resolvedTarget = printerToUse || 'default';
 
       // Only send AutoCut raw command to dedicated kitchen printer that needs raw cut
-      const isBillPrinterTarget = config.bill_printer_name && printerToUse &&
-        (printerToUse.toLowerCase() === config.bill_printer_name.toLowerCase());
-      shouldAutoCut = isKitchenTicket && !isBillPrinterTarget;
+      // (can be disabled via "disable_raw_cut": true if printer driver already auto-cuts and ejects a blank tail strip)
+      const billList = Array.isArray(config.bill_printers) && config.bill_printers.length > 0
+        ? config.bill_printers
+        : (config.bill_printer_name ? [config.bill_printer_name] : []);
+      const isBillPrinterTarget = printerToUse && billList.some(b =>
+        String(b || '').trim().toLowerCase() === printerToUse.trim().toLowerCase()
+      );
+      shouldAutoCut = isKitchenTicket && !isBillPrinterTarget && config.disable_raw_cut !== true;
 
       // Restaurant name (prefer config.restaurant_name, then job/contentData payload)
       const restName = (config.restaurant_name && config.restaurant_name.trim()) ||
@@ -2147,10 +2235,14 @@ function formatKOT(text, targetWidth = 46, contentData = null, job = null) {
       continue;
     }
 
-    // 3. Headers: "KITCHEN ORDER", "KOT #...", "ORDER #..."
-    if (/^(kitchen\s*order(\s*ticket)?|kot\s*#.*|kot\s*:.*|order\s*#.*|dine\s*in|takeaway|take\s*away|delivery)$/i.test(trimmed)) {
+    // 3. Headers: "KITCHEN ORDER", "KOT ORDER (R)", "KOT #...", "ORDER #..." (never prepend "1x"!)
+    if (/^(?:\d+\s*[xX]\s+)?(kitchen\s*order(\s*ticket)?(\s*\([^)]*\))?(\s+\d+)?|kot\s*order(\s*\([^)]*\))?(\s+\d+)?|kot\s*#.*|kot\s*:.*|order\s*#.*|dine\s*in|takeaway|take\s*away|delivery|parcel|pickup|pick\s*up)$/i.test(trimmed)) {
       collectingAddress = false;
-      const cleanHeader = trimmed.replace(/^[*_\-\s]+|[*_\-\s]+$/g, '');
+      const cleanHeader = trimmed
+        .replace(/^[*_\-\s]+|[*_\-\s]+$/g, '')
+        .replace(/^\d+\s*[xX]\s+(?=(?:kot|kitchen)\s*order\b)/i, '')
+        .replace(/(\b(?:kot|kitchen)\s*order(?:\s*\([^)]*\))?)\s+\d+$/i, '$1')
+        .trim();
       const specHeader = getNonDineInOrderType(cleanHeader);
       if (specHeader) {
         if (!hasPrintedOrderType) {
@@ -2160,8 +2252,8 @@ function formatKOT(text, targetWidth = 46, contentData = null, job = null) {
         }
         continue;
       }
-      const padLeft = Math.max(0, Math.floor((targetWidth - trimmed.length) / 2));
-      processedLines.push(' '.repeat(padLeft) + trimmed);
+      const padLeft = Math.max(0, Math.floor((targetWidth - cleanHeader.length) / 2));
+      processedLines.push(' '.repeat(padLeft) + cleanHeader);
       continue;
     }
 
@@ -2210,15 +2302,16 @@ function formatKOT(text, targetWidth = 46, contentData = null, job = null) {
       continue;
     }
 
-    // 5. In Delivery KOT, check for Customer Address
+    // 5. In Delivery KOT, check for Customer Address (omit "Address:" label on KOT)
     const addrMatch = trimmed.match(/^(?:address|addr|delivery\s*address|cust(?:omer)?\s*address)\s*[:.\-]?\s*(.*)$/i);
     if (addrMatch) {
       let addrVal = addrMatch[1].trim();
       customerAddress = addrVal;
       collectingAddress = true;
-      const addrText = `Address: ${addrVal}`;
-      const padLeft = Math.max(0, Math.floor((targetWidth - Math.min(targetWidth, addrText.length)) / 2));
-      processedLines.push(' '.repeat(padLeft) + addrText);
+      if (addrVal) {
+        const padLeft = Math.max(0, Math.floor((targetWidth - Math.min(targetWidth, addrVal.length)) / 2));
+        processedLines.push(' '.repeat(padLeft) + addrVal);
+      }
       continue;
     }
 
@@ -2357,9 +2450,9 @@ function formatKOT(text, targetWidth = 46, contentData = null, job = null) {
       continue;
     }
 
-    // If item row is formatted as "Item Name 1" or "Item Name 1 0.00 0.00"
+    // If item row is formatted as "Item Name 1" or "Item Name 1 0.00 0.00" (never match KOT/Kitchen headers!)
     const itemMatch = trimmed.match(/^(.+?)\s+(\d+)(\s+[\d.,]+)?(\s+[\d.,]+)?$/);
-    if (itemMatch && !trimmed.includes(':')) {
+    if (itemMatch && !trimmed.includes(':') && !/^(?:kot|kitchen)\s*order\b/i.test(trimmed) && !/^(?:kot|order|token)\s*#/i.test(trimmed)) {
       const itemName = itemMatch[1].trim();
       const qty = itemMatch[2];
       const itemStr = `${qty}x ${itemName}`;
@@ -2598,6 +2691,14 @@ function formatBill(text, targetWidth = 46, contentData = null, job = null) {
         itemBuffer = [];
       }
       processedLines.push('-'.repeat(targetWidth));
+      continue;
+    }
+
+    // 1.5 Remove item/order notes and cooking instructions from CUSTOMER BILL only (notes remain on KOT)
+    const isExplicitBillNote = /^(?:[-*\u2022]\s*)?(?:note|notes|item\s*note|special\s*note|cooking\s*(?:note|instruction|instructions)|instruction|instructions|special\s*instruction|special\s*instructions|remark|remarks|comment|comments|customization|modifier|addon|choice|option)\s*:/i.test(trimmed);
+    const isItemRowWithPrices = /\s+\d+\s+[\d.,]+\s+[\d.,]+$/.test(trimmed);
+    const isBulletBillNote = seenItemTable && !hasPrintedSubTotal && /^[-*\u2022]\s+\S/.test(trimmed) && !isItemRowWithPrices;
+    if (isExplicitBillNote || isBulletBillNote) {
       continue;
     }
 
@@ -3060,7 +3161,7 @@ function formatBill(text, targetWidth = 46, contentData = null, job = null) {
       continue;
     }
 
-    // 7.5 Customer Address (Bill): Left-aligned with Address: label
+    // 7.5 Customer Address (Bill): Skip empty/"Address on file" placeholders and merge wrapped lines
     const addrMatch = trimmed.match(/^(?:address|addr|location|delivery\s*address)\s*[:.\-]?\s*(.*)$/i);
     if (addrMatch) {
       if (itemBuffer.length > 0) {
@@ -3070,7 +3171,7 @@ function formatBill(text, targetWidth = 46, contentData = null, job = null) {
       let addrVal = addrMatch[1].trim();
       while (i + 1 < rawLines.length) {
         const nextLine = rawLines[i + 1].trim();
-        if (nextLine && !nextLine.includes(':') && !/^[-=_*]{3,}$/.test(nextLine) && !/^(token|item|tot|total|sub|grand|cashier|ph|phone)/i.test(nextLine)) {
+        if (nextLine && !/^(?:token|item|qty|tot|total|sub|grand|cashier|ph|phone|mob|mobile|date|bill|table|zone|order|name|customer|cgst|sgst|igst|gst|discount|service|thanks|thank\s*you)\b/i.test(nextLine) && !/^[-=_*]{3,}$/.test(nextLine)) {
           if (/[a-zA-Z]$/.test(addrVal) && /^[a-z]/.test(nextLine)) {
             addrVal += nextLine;
           } else {
@@ -3081,7 +3182,12 @@ function formatBill(text, targetWidth = 46, contentData = null, job = null) {
           break;
         }
       }
-      processedLines.push(`Address: ${addrVal.trim()}`);
+      addrVal = addrVal.replace(/\s+/g, ' ').trim();
+      if (isPlaceholderAddress(addrVal)) {
+        processedLines.push('Address: N/A');
+      } else {
+        processedLines.push(`Address: ${addrVal}`);
+      }
       continue;
     }
 
@@ -3366,7 +3472,16 @@ async function pollPrintJobs() {
           } catch (e) { }
         }
 
-        let content = (contentData && contentData.content) ? contentData.content : (typeof contentData === 'string' ? contentData : JSON.stringify(contentData));
+        let content = (contentData && typeof contentData.content === 'string')
+          ? contentData.content
+          : (typeof contentData === 'string' ? contentData : (contentData && contentData.content != null ? String(contentData.content) : ''));
+
+        if (!hasPrintableContent(content)) {
+          console.warn(`[WARN] Skipping blank print job ${job.job_id} (server_type: ${job.job_type || 'unknown'}, empty content)`);
+          failedJobRetries.delete(job.job_id);
+          markJobCompleted(job.job_id).catch(() => {});
+          return;
+        }
 
         // Only extract/lookup customer address from explicit structured fields or real Delivery/Address lines
         // (Never treat restaurant footer phone number as customer phone!)
@@ -3390,7 +3505,7 @@ async function pollPrintJobs() {
           }
         }
 
-        if (completeAddress) {
+        if (completeAddress && !isPlaceholderAddress(completeAddress)) {
           console.log(`[INFO] Customer Address: ${completeAddress}`);
           if (customerPhone && (isDeliveryOrder || rawAddrMatch)) {
             rememberCustomerAddress(customerPhone, completeAddress);
@@ -3402,37 +3517,16 @@ async function pollPrintJobs() {
         const isKitchenTicket = jobType === 'kot' || jobType === 'kitchen' || isKOT(content);
         console.log(`[INFO] Job ${job.job_id} detected as ${isKitchenTicket ? 'KOT' : 'BILL'} (server_type: ${job.job_type || 'unknown'})`);
 
-        // Resolve primary target printer (POS specified, KOT, Bill, Bar, Delivery, etc.)
-        const resolved = resolvePrinterForJob(job, content, contentData);
-        const primaryPrinter = resolved.printerName;
+        // Resolve target printers using explicit per-printer rules (or legacy fallback)
+        const routing = resolveTargetPrintersForJob(job, content, contentData, isKitchenTicket);
+        const targetPrinters = routing.targetPrinters;
 
-        // Determine target printers for this job
-        const targetPrinters = [];
-        const addedTargets = new Set();
-        const addTarget = (name, role) => {
-          const clean = (name || '').trim();
-          if (!clean) return;
-          const k = clean.toLowerCase();
-          if (addedTargets.has(k)) return;
-          addedTargets.add(k);
-          targetPrinters.push({ printerName: clean, role });
-        };
-
-        if (primaryPrinter) {
-          addTarget(primaryPrinter, resolved.role);
-        }
-        // When printing KOT to both printers, ALWAYS ensure BOTH Kitchen Printer and Bill Printer receive it
-        // (even if the server tagged the job with a Bill device name or alias)
-        if (isKitchenTicket && config.kot_print_to_both === true) {
-          if (config.kot_printer_name) {
-            addTarget(config.kot_printer_name, 'Kitchen (KOT) Printer');
-          }
-          if (config.bill_printer_name) {
-            addTarget(config.bill_printer_name, 'Counter / Bill Printer (KOT)');
-          }
-        }
-        if (targetPrinters.length === 0) {
-          addTarget(config.printer_name || 'default', isKitchenTicket ? 'Kitchen (KOT) Printer' : 'Billing Printer');
+        if (routing.disabledByRule || targetPrinters.length === 0) {
+          const scopeLabel = routing.nonDineInType ? `${routing.nonDineInType} ` : 'Dine-In ';
+          console.log(`[INFO] ${scopeLabel}${isKitchenTicket ? 'KOT' : 'BILL'} printing disabled by printer settings (Job: ${job.job_id}). Marking completed.`);
+          failedJobRetries.delete(job.job_id);
+          markJobCompleted(job.job_id).catch(() => {});
+          return;
         }
 
         // Build optional order metadata key so two rapid Pickup KOTs with identical items are NOT dropped
@@ -3545,7 +3639,7 @@ process.on('exit', () => {
   releaseLock();
 });
 
-export { formatKOT, formatBill, formatReceipt, wrapText, resolvePrinterForJob, isDuplicateContent, isKOT, extractServiceChargeInfo, formatTableDisplay, getNonDineInOrderType, extractJobLogDetails };
+export { formatKOT, formatBill, formatReceipt, wrapText, resolvePrinterForJob, resolveTargetPrintersForJob, detectNonDineInOrderType, isDuplicateContent, isKOT, extractServiceChargeInfo, formatTableDisplay, getNonDineInOrderType, extractJobLogDetails };
 
 const isMain = process.argv[1] && (process.argv[1].endsWith('print-worker-restaurant.js') || process.argv[1].endsWith('print-worker-restaurant'));
 if (isMain) {
