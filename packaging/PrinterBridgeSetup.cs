@@ -698,11 +698,50 @@ public class PrinterBridgeSetup : Form
                                 (proc.MainModule != null && proc.MainModule.FileName != null &&
                                  proc.MainModule.FileName.StartsWith(appDir, StringComparison.OrdinalIgnoreCase)))
                             {
-                                proc.Kill();
-                                proc.WaitForExit(2000);
+                                ProcessStartInfo tkPsi = new ProcessStartInfo("taskkill.exe", "/F /T /PID " + proc.Id);
+                                tkPsi.CreateNoWindow = true;
+                                tkPsi.UseShellExecute = false;
+                                tkPsi.WindowStyle = ProcessWindowStyle.Hidden;
+                                using (Process tk = Process.Start(tkPsi))
+                                {
+                                    if (tk != null) tk.WaitForExit(4000);
+                                }
+                                try { if (!proc.HasExited) proc.Kill(); } catch {}
+                                try { proc.WaitForExit(2000); } catch {}
                             }
                         }
                         catch {}
+                    }
+                }
+            }
+            catch {}
+
+            // Kill any orphaned raw-print.ps1 -Daemon processes left behind from prior crashes/kills
+            try
+            {
+                string psKillCmd = "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*raw-print.ps1*' -and $_.CommandLine -like '*-Daemon*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+                ProcessStartInfo kpPsi = new ProcessStartInfo("powershell.exe", "-NoProfile -NonInteractive -WindowStyle Hidden -Command \"" + psKillCmd + "\"");
+                kpPsi.CreateNoWindow = true;
+                kpPsi.UseShellExecute = false;
+                kpPsi.WindowStyle = ProcessWindowStyle.Hidden;
+                using (Process kp = Process.Start(kpPsi))
+                {
+                    if (kp != null) kp.WaitForExit(5000);
+                }
+            }
+            catch {}
+
+            // Clean stale lock files from BOTH Temp and ProgramData\PrinterBridge so PID reuse never blocks startup
+            try
+            {
+                foreach (string lockDir in new[] { Path.GetTempPath(), Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "PrinterBridge") })
+                {
+                    if (Directory.Exists(lockDir))
+                    {
+                        foreach (string lf in Directory.GetFiles(lockDir, "print-worker-*.lock"))
+                        {
+                            try { File.Delete(lf); } catch {}
+                        }
                     }
                 }
             }

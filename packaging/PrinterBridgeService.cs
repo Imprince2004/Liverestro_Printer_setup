@@ -90,13 +90,10 @@ public class PrinterBridgeService : ServiceBase
                 return;
             }
 
-            // Cleanup stale lock / heartbeat files
+            // Cleanup stale lock / heartbeat files in BOTH Temp and ProgramData\PrinterBridge
+            CleanupStaleLockFiles();
             try
             {
-                foreach (var file in Directory.GetFiles(Path.GetTempPath(), "print-worker-*.lock"))
-                {
-                    File.Delete(file);
-                }
                 string hbFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "heartbeat.json");
                 if (File.Exists(hbFile)) File.Delete(hbFile);
             }
@@ -175,6 +172,67 @@ public class PrinterBridgeService : ServiceBase
         }
     }
 
+    private void CleanupStaleLockFiles()
+    {
+        try
+        {
+            string tempDir = Path.GetTempPath();
+            if (Directory.Exists(tempDir))
+            {
+                foreach (var file in Directory.GetFiles(tempDir, "print-worker-*.lock"))
+                {
+                    try { File.Delete(file); } catch {}
+                }
+            }
+        }
+        catch {}
+        try
+        {
+            string commonDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "PrinterBridge");
+            if (Directory.Exists(commonDir))
+            {
+                foreach (var file in Directory.GetFiles(commonDir, "print-worker-*.lock"))
+                {
+                    try { File.Delete(file); } catch {}
+                }
+            }
+        }
+        catch {}
+    }
+
+    private void KillProcessTree(int pid)
+    {
+        try
+        {
+            ProcessStartInfo psi = new ProcessStartInfo("taskkill.exe", "/F /T /PID " + pid);
+            psi.CreateNoWindow = true;
+            psi.UseShellExecute = false;
+            psi.WindowStyle = ProcessWindowStyle.Hidden;
+            using (Process p = Process.Start(psi))
+            {
+                if (p != null) p.WaitForExit(4000);
+            }
+        }
+        catch {}
+    }
+
+    private void KillOrphanedPrintDaemons()
+    {
+        try
+        {
+            string psCmd = "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*raw-print.ps1*' -and $_.CommandLine -like '*-Daemon*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+            ProcessStartInfo psi = new ProcessStartInfo("powershell.exe", "-NoProfile -NonInteractive -WindowStyle Hidden -Command \"" + psCmd + "\"");
+            psi.CreateNoWindow = true;
+            psi.UseShellExecute = false;
+            psi.WindowStyle = ProcessWindowStyle.Hidden;
+            using (Process p = Process.Start(psi))
+            {
+                if (p != null) p.WaitForExit(5000);
+            }
+        }
+        catch {}
+    }
+
     private void StopNodeProcess()
     {
         try
@@ -183,13 +241,16 @@ public class PrinterBridgeService : ServiceBase
             {
                 if (!nodeProcess.HasExited)
                 {
-                    nodeProcess.Kill();
-                    nodeProcess.WaitForExit(5000);
+                    KillProcessTree(nodeProcess.Id);
+                    try { if (!nodeProcess.HasExited) nodeProcess.Kill(); } catch {}
+                    try { nodeProcess.WaitForExit(5000); } catch {}
                 }
                 nodeProcess.Close();
                 nodeProcess = null;
             }
             KillDuplicateProcesses();
+            KillOrphanedPrintDaemons();
+            CleanupStaleLockFiles();
         }
         catch (Exception ex)
         {
@@ -209,12 +270,14 @@ public class PrinterBridgeService : ServiceBase
                     string procPath = proc.MainModule.FileName.ToLower();
                     if (procPath.StartsWith(currentFolder))
                     {
-                        proc.Kill();
-                        proc.WaitForExit(3000);
+                        KillProcessTree(proc.Id);
+                        try { if (!proc.HasExited) proc.Kill(); } catch {}
+                        try { proc.WaitForExit(3000); } catch {}
                     }
                 }
                 catch {}
             }
+            KillOrphanedPrintDaemons();
         }
         catch {}
     }
@@ -251,7 +314,8 @@ public class PrinterBridgeService : ServiceBase
                         Log("ERROR", "Printer Bridge Unresponsive");
                         Log("INFO", "Automatic Restart");
                         
-                        try { nodeProcess.Kill(); } catch {}
+                        try { KillProcessTree(nodeProcess.Id); } catch {}
+                        try { if (!nodeProcess.HasExited) nodeProcess.Kill(); } catch {}
                         
                         StartNodeProcess();
                         Log("INFO", "Recovery Successful");

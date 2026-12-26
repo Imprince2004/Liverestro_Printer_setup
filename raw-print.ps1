@@ -2040,7 +2040,7 @@ $printDoc.add_PrintPage({
             }
             
             $kvLabelFont = if ($isKOT) { $fontKOTMetaLabel } else { $fontLabelSmall }
-            $kvValueFont = if ($isKOT) { $fontKOTMetaValue } else { $fontValueSmall }
+            $kvValueFont = if ($isKOT -and $label -match '(?i)^Table:\s*$') { $fontKOTMetaLabel } elseif ($isKOT) { $fontKOTMetaValue } else { $fontValueSmall }
             $lineHeight = $kvLabelFont.GetHeight($e.Graphics) + 2
             $labelSize = $e.Graphics.MeasureString($label, $kvLabelFont, [int]1000, $formatLeft)
             

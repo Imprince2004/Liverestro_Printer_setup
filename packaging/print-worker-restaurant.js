@@ -177,7 +177,7 @@ const api = axios.create({
   },
   httpAgent,
   httpsAgent,
-  timeout: 5000
+  timeout: 10000
 });
 
 /**
@@ -1119,15 +1119,38 @@ async function printLocally(jobId, content, completeAddress = '', targetPrinter 
         }
 
         await new Promise((resolve, reject) => {
+          let settled = false;
           const child = spawn('powershell.exe', args, {
             windowsHide: true,
             stdio: 'ignore'
           });
+          const fallbackTimer = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              try {
+                if (child.pid) {
+                  spawnSync('taskkill.exe', ['/F', '/T', '/PID', String(child.pid)], { windowsHide: true, stdio: 'ignore' });
+                }
+              } catch (e) {}
+              try { child.kill(); } catch (e) {}
+              reject(new Error('Fallback PowerShell print timed out after 25s'));
+            }
+          }, 25000);
+          if (fallbackTimer.unref) fallbackTimer.unref();
+
           child.on('close', (code) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(fallbackTimer);
             if (code === 0) resolve(true);
             else reject(new Error(`PowerShell printing failed with exit code ${code}`));
           });
-          child.on('error', reject);
+          child.on('error', (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(fallbackTimer);
+            reject(err);
+          });
         });
       }
     } else {
@@ -3322,21 +3345,38 @@ const PROCESSED_JOBS_FILE = fs.existsSync(GLOBAL_BRIDGE_DIR)
   ? path.join(GLOBAL_BRIDGE_DIR, `.processed_jobs_${config.restaurant_id}.json`)
   : path.join(path.resolve('.'), '.processed_jobs.json');
 
-// 1. Single-Instance Lock across all user and service sessions
+// 1. Single-Instance Lock across all user and service sessions (immune to Windows PID reuse)
+function isNodeWorkerPid(pid) {
+  if (!pid || isNaN(pid)) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (e) {
+    return false;
+  }
+  if (process.platform === 'win32') {
+    try {
+      const out = execSync(`tasklist /FI "PID eq ${pid}" /FO CSV /NH`, { windowsHide: true, encoding: 'utf8', timeout: 3000 });
+      return /"node\.exe"/i.test(out);
+    } catch (e) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function acquireLock() {
   if (fs.existsSync(LOCK_FILE)) {
     try {
       const content = fs.readFileSync(LOCK_FILE, 'utf-8').trim();
       const pid = parseInt(content, 10);
       if (pid && !isNaN(pid) && pid !== process.pid) {
-        try {
-          process.kill(pid, 0); // Check if process is currently running
+        if (isNodeWorkerPid(pid)) {
           console.error(`[ERROR] Another instance of Print Worker (PID: ${pid}) is already running.`);
           console.error(`[ERROR] Running multiple instances causes duplicate receipt prints.`);
           console.error(`[ERROR] Exiting this process immediately to prevent duplicate prints.`);
           process.exit(0);
-        } catch (e) {
-          // PID is dead, safe to overwrite stale lock
+        } else {
+          // PID is dead or was reused by an unrelated Windows process after crash/restart
           console.log(`[WARN] Cleaned up stale lock file from PID ${pid}`);
         }
       }
@@ -3416,16 +3456,24 @@ function isDuplicateContent(content, targetPrinter = '', jobId = '', metaKey = '
 }
 
 let isPolling = false;
+let pollStartedAt = 0;
 
 /**
  * Poll for pending jobs
  */
 async function pollPrintJobs() {
   if (isPolling) {
-    return; // Previous poll is still executing, skip
+    // Safety watchdog: never allow a hung job or socket to freeze polling forever
+    if (pollStartedAt > 0 && (Date.now() - pollStartedAt) > 45000) {
+      console.warn(`[WARN] Previous poll stuck for >45s. Resetting poll lock.`);
+      isPolling = false;
+    } else {
+      return; // Previous poll is still executing, skip
+    }
   }
 
   isPolling = true;
+  pollStartedAt = Date.now();
 
   try {
     const response = await api.get(`/print-queue/${config.restaurant_id}/pending`);
