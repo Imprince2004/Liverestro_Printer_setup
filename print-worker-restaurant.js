@@ -985,6 +985,26 @@ function hasPrintableContent(text) {
 
 let tempFileSeq = 0;
 
+function getPrinterPaperSize(printerName) {
+  const map = config && config.printer_paper_sizes;
+  let raw = '';
+  if (map && typeof map === 'object' && printerName) {
+    const target = String(printerName).trim().toLowerCase();
+    for (const [k, v] of Object.entries(map)) {
+      if (String(k || '').trim().toLowerCase() === target) {
+        raw = String(v || '').trim();
+        break;
+      }
+    }
+  }
+  if (!raw && config && config.paper_size) {
+    raw = String(config.paper_size).trim();
+  }
+  if (/^58/i.test(raw)) return '58mm';
+  if (/^80/i.test(raw)) return '80mm';
+  return '';
+}
+
 async function printLocally(jobId, content, completeAddress = '', targetPrinter = '', contentData = null, job = null) {
   const tStart = Date.now();
   const isKitchenTicket = (job && (job.job_type === 'kot' || job.job_type === 'kitchen')) || isKOT(content);
@@ -1053,6 +1073,7 @@ async function printLocally(jobId, content, completeAddress = '', targetPrinter 
         (job && (job.restaurant_name || job.outlet_name || job.restaurant)) ||
         (contentData && (contentData.restaurant_name || contentData.outlet_name || contentData.restaurant || (contentData.order && (contentData.order.restaurant_name || contentData.order.outlet_name))));
 
+      const paperSize = getPrinterPaperSize(printerToUse);
       const daemonPayload = {
         filePath: tempFile,
         printerName: printerToUse || '',
@@ -1063,6 +1084,7 @@ async function printLocally(jobId, content, completeAddress = '', targetPrinter 
         customerAddress: completeAddress || '',
         billSlogan: (config.bill_slogan && String(config.bill_slogan).trim()) ? String(config.bill_slogan).trim() : '',
         logoPath: (config.logo_path && String(config.logo_path).trim()) ? String(config.logo_path).trim() : '',
+        paperSize: paperSize,
         autoCut: Boolean(shouldAutoCut),
         isKOT: Boolean(isKitchenTicket)
       };
@@ -1116,6 +1138,9 @@ async function printLocally(jobId, content, completeAddress = '', targetPrinter 
         }
         if (daemonPayload.logoPath) {
           args.push('-LogoPath', daemonPayload.logoPath);
+        }
+        if (daemonPayload.paperSize) {
+          args.push('-PaperSize', daemonPayload.paperSize);
         }
 
         await new Promise((resolve, reject) => {

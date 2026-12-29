@@ -51,6 +51,7 @@ public class PrinterBridgeSetup : Form
         public CheckBox ChkBill;
         public CheckBox ChkKot;
         public CheckBox ChkTpdKot;
+        public ComboBox CmbPaperSize;
     }
     private System.Collections.Generic.Dictionary<string, PrinterRuleControls> printerRuleSelectors = new System.Collections.Generic.Dictionary<string, PrinterRuleControls>();
     private ToolTip printerToolTip = new ToolTip();
@@ -284,34 +285,42 @@ public class PrinterBridgeSetup : Form
         Label hdrPrinter = new Label();
         hdrPrinter.Text = "Printer";
         hdrPrinter.Location = new Point(8, 3);
-        hdrPrinter.Size = new Size(175, 16);
+        hdrPrinter.Size = new Size(154, 16);
         hdrPrinter.Font = new Font("Segoe UI", 7.5f, FontStyle.Bold);
         hdrPrinter.ForeColor = Color.DimGray;
         pnlPrintersList.Controls.Add(hdrPrinter);
 
         Label hdrBill = new Label();
         hdrBill.Text = "Bill";
-        hdrBill.Location = new Point(192, 3);
-        hdrBill.Size = new Size(45, 16);
+        hdrBill.Location = new Point(168, 3);
+        hdrBill.Size = new Size(44, 16);
         hdrBill.Font = new Font("Segoe UI", 7.5f, FontStyle.Bold);
         hdrBill.ForeColor = Color.DimGray;
         pnlPrintersList.Controls.Add(hdrBill);
 
         Label hdrKot = new Label();
         hdrKot.Text = "Dine KOT";
-        hdrKot.Location = new Point(242, 3);
-        hdrKot.Size = new Size(60, 16);
+        hdrKot.Location = new Point(214, 3);
+        hdrKot.Size = new Size(54, 16);
         hdrKot.Font = new Font("Segoe UI", 7.5f, FontStyle.Bold);
         hdrKot.ForeColor = Color.DimGray;
         pnlPrintersList.Controls.Add(hdrKot);
 
         Label hdrTpd = new Label();
         hdrTpd.Text = "T/P/D KOT";
-        hdrTpd.Location = new Point(308, 3);
-        hdrTpd.Size = new Size(110, 16);
+        hdrTpd.Location = new Point(272, 3);
+        hdrTpd.Size = new Size(78, 16);
         hdrTpd.Font = new Font("Segoe UI", 7.5f, FontStyle.Bold);
         hdrTpd.ForeColor = Color.DimGray;
         pnlPrintersList.Controls.Add(hdrTpd);
+
+        Label hdrPaper = new Label();
+        hdrPaper.Text = "Paper";
+        hdrPaper.Location = new Point(356, 3);
+        hdrPaper.Size = new Size(68, 16);
+        hdrPaper.Font = new Font("Segoe UI", 7.5f, FontStyle.Bold);
+        hdrPaper.ForeColor = Color.DimGray;
+        pnlPrintersList.Controls.Add(hdrPaper);
 
         int yPos = 22;
         try
@@ -326,44 +335,55 @@ public class PrinterBridgeSetup : Form
                 Label lblName = new Label();
                 lblName.Text = p;
                 lblName.Location = new Point(8, yPos + 3);
-                lblName.Size = new Size(180, 20);
+                lblName.Size = new Size(156, 20);
                 lblName.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular);
                 lblName.AutoEllipsis = true;
                 printerToolTip.SetToolTip(lblName, p);
 
                 CheckBox chkBill = new CheckBox();
                 chkBill.Text = "Bill";
-                chkBill.Location = new Point(192, yPos);
-                chkBill.Size = new Size(48, 22);
+                chkBill.Location = new Point(168, yPos);
+                chkBill.Size = new Size(44, 22);
                 chkBill.Font = new Font("Segoe UI", 8.0f, FontStyle.Regular);
                 chkBill.Checked = !isVirtual;
                 printerToolTip.SetToolTip(chkBill, "Print Bills (Dine-In, Take Away, Parcel, Delivery, Pickup)");
 
                 CheckBox chkKot = new CheckBox();
                 chkKot.Text = "KOT";
-                chkKot.Location = new Point(242, yPos);
-                chkKot.Size = new Size(56, 22);
+                chkKot.Location = new Point(214, yPos);
+                chkKot.Size = new Size(52, 22);
                 chkKot.Font = new Font("Segoe UI", 8.0f, FontStyle.Regular);
                 chkKot.Checked = !isVirtual;
                 printerToolTip.SetToolTip(chkKot, "Print Dine-In KOT");
 
                 CheckBox chkTpd = new CheckBox();
                 chkTpd.Text = "KOT Only";
-                chkTpd.Location = new Point(308, yPos);
-                chkTpd.Size = new Size(110, 22);
+                chkTpd.Location = new Point(272, yPos);
+                chkTpd.Size = new Size(78, 22);
                 chkTpd.Font = new Font("Segoe UI", 8.0f, FontStyle.Regular);
                 chkTpd.Checked = !isVirtual;
                 printerToolTip.SetToolTip(chkTpd, "Take Away / Parcel / Delivery / Pickup KOT ONLY (No Bill)");
+
+                ComboBox cmbPaper = new ComboBox();
+                cmbPaper.DropDownStyle = ComboBoxStyle.DropDownList;
+                cmbPaper.Items.AddRange(new object[] { "80mm", "58mm" });
+                cmbPaper.SelectedIndex = 0;
+                cmbPaper.Location = new Point(356, yPos + 1);
+                cmbPaper.Size = new Size(66, 22);
+                cmbPaper.Font = new Font("Segoe UI", 8.0f, FontStyle.Regular);
+                printerToolTip.SetToolTip(cmbPaper, "Paper size for bill formatting (58mm = 2-inch, 80mm = 3-inch)");
 
                 PrinterRuleControls rules = new PrinterRuleControls();
                 rules.ChkBill = chkBill;
                 rules.ChkKot = chkKot;
                 rules.ChkTpdKot = chkTpd;
+                rules.CmbPaperSize = cmbPaper;
 
                 pnlPrintersList.Controls.Add(lblName);
                 pnlPrintersList.Controls.Add(chkBill);
                 pnlPrintersList.Controls.Add(chkKot);
                 pnlPrintersList.Controls.Add(chkTpd);
+                pnlPrintersList.Controls.Add(cmbPaper);
                 printerRuleSelectors[p] = rules;
 
                 yPos += 25;
@@ -398,6 +418,19 @@ public class PrinterBridgeSetup : Form
             }
         }
         return "[" + string.Join(", ", escaped.ToArray()) + "]";
+    }
+
+    private static string ToJsonStringMap(System.Collections.Generic.Dictionary<string, string> map)
+    {
+        System.Collections.Generic.List<string> pairs = new System.Collections.Generic.List<string>();
+        foreach (var kv in map)
+        {
+            if (!string.IsNullOrEmpty(kv.Key) && !string.IsNullOrEmpty(kv.Value))
+            {
+                pairs.Add("\"" + EscapeJson(kv.Key) + "\": \"" + EscapeJson(kv.Value) + "\"");
+            }
+        }
+        return "{" + string.Join(", ", pairs.ToArray()) + "}";
     }
 
     private void BuildInstallPanel()
@@ -811,6 +844,7 @@ public class PrinterBridgeSetup : Form
             System.Collections.Generic.List<string> billPrinters = new System.Collections.Generic.List<string>();
             System.Collections.Generic.List<string> kotPrinters = new System.Collections.Generic.List<string>();
             System.Collections.Generic.List<string> tpdKotPrinters = new System.Collections.Generic.List<string>();
+            System.Collections.Generic.Dictionary<string, string> printerPaperSizes = new System.Collections.Generic.Dictionary<string, string>();
             string selectedBill = "";
             string selectedKot = "";
             bool kotPrintToBoth = false;
@@ -828,7 +862,11 @@ public class PrinterBridgeSetup : Form
                     bool doBill = rules.ChkBill != null && rules.ChkBill.Checked;
                     bool doKot = rules.ChkKot != null && rules.ChkKot.Checked;
                     bool doTpdKot = rules.ChkTpdKot != null && rules.ChkTpdKot.Checked;
+                    string paperSize = (rules.CmbPaperSize != null && rules.CmbPaperSize.SelectedItem != null)
+                        ? rules.CmbPaperSize.SelectedItem.ToString()
+                        : "80mm";
 
+                    printerPaperSizes[pName] = paperSize;
                     if (doBill) billPrinters.Add(pName);
                     if (doKot) kotPrinters.Add(pName);
                     if (doTpdKot) tpdKotPrinters.Add(pName);
@@ -886,7 +924,7 @@ public class PrinterBridgeSetup : Form
             }
 
             string configJson = string.Format(
-                "{{\r\n  \"api_url\": \"https://pos.liverestro.com/api/v1\",\r\n  \"printer_token\": \"{0}\",\r\n  \"restaurant_id\": {1},\r\n  \"restaurant_name\": \"{2}\",\r\n  \"instagram_handle\": \"{3}\",\r\n  \"bill_slogan\": \"{10}\",\r\n  \"logo_path\": \"{11}\",\r\n  \"printer_name\": \"{4}\",\r\n  \"bill_printer_name\": \"{5}\",\r\n  \"kot_printer_name\": \"{6}\",\r\n  \"kot_print_to_both\": {9},\r\n  \"bill_printers\": {12},\r\n  \"kot_printers\": {13},\r\n  \"non_dine_in_kot_printers\": {14},\r\n  \"bar_printer_name\": \"{7}\",\r\n  \"delivery_printer_name\": \"{8}\",\r\n  \"default_table\": \"Table-1\",\r\n  \"printers\": {{\r\n    \"_80Series2\": \"{5}\",\r\n    \"80Series\": \"{5}\",\r\n    \"Default Bill Printer\": \"{5}\",\r\n    \"Bill Printer\": \"{5}\",\r\n    \"Billing Printer\": \"{5}\",\r\n    \"Counter Printer\": \"{5}\",\r\n    \"Kitchen Printer\": \"{6}\",\r\n    \"KOT Printer\": \"{6}\",\r\n    \"Kitchen\": \"{6}\",\r\n    \"KOT\": \"{6}\"\r\n  }},\r\n  \"polling_interval\": 300\r\n}}",
+                "{{\r\n  \"api_url\": \"https://pos.liverestro.com/api/v1\",\r\n  \"printer_token\": \"{0}\",\r\n  \"restaurant_id\": {1},\r\n  \"restaurant_name\": \"{2}\",\r\n  \"instagram_handle\": \"{3}\",\r\n  \"bill_slogan\": \"{10}\",\r\n  \"logo_path\": \"{11}\",\r\n  \"printer_name\": \"{4}\",\r\n  \"bill_printer_name\": \"{5}\",\r\n  \"kot_printer_name\": \"{6}\",\r\n  \"kot_print_to_both\": {9},\r\n  \"bill_printers\": {12},\r\n  \"kot_printers\": {13},\r\n  \"non_dine_in_kot_printers\": {14},\r\n  \"printer_paper_sizes\": {15},\r\n  \"bar_printer_name\": \"{7}\",\r\n  \"delivery_printer_name\": \"{8}\",\r\n  \"default_table\": \"Table-1\",\r\n  \"printers\": {{\r\n    \"_80Series2\": \"{5}\",\r\n    \"80Series\": \"{5}\",\r\n    \"Default Bill Printer\": \"{5}\",\r\n    \"Bill Printer\": \"{5}\",\r\n    \"Billing Printer\": \"{5}\",\r\n    \"Counter Printer\": \"{5}\",\r\n    \"Kitchen Printer\": \"{6}\",\r\n    \"KOT Printer\": \"{6}\",\r\n    \"Kitchen\": \"{6}\",\r\n    \"KOT\": \"{6}\"\r\n  }},\r\n  \"polling_interval\": 300\r\n}}",
                 EscapeJson(validatedToken),
                 restId,
                 EscapeJson(existingRestName),
@@ -901,7 +939,8 @@ public class PrinterBridgeSetup : Form
                 EscapeJson(savedLogoPath),
                 ToJsonStringArray(billPrinters),
                 ToJsonStringArray(kotPrinters),
-                ToJsonStringArray(tpdKotPrinters)
+                ToJsonStringArray(tpdKotPrinters),
+                ToJsonStringMap(printerPaperSizes)
             );
             
             File.WriteAllText(Path.Combine(appDir, "print-worker-config.json"), configJson);

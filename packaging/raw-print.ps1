@@ -18,6 +18,8 @@
     [Parameter(Mandatory = $false)]
     [string]$LogoPath = "",
     [Parameter(Mandatory = $false)]
+    [string]$PaperSize = "",
+    [Parameter(Mandatory = $false)]
     [switch]$AutoCut,
     [Parameter(Mandatory = $false)]
     [switch]$IsKOT,
@@ -336,6 +338,9 @@ $script:formatCenter.Alignment = [System.Drawing.StringAlignment]::Center
 $script:formatRight = New-Object System.Drawing.StringFormat($script:formatLeft)
 $script:formatRight.Alignment = [System.Drawing.StringAlignment]::Far
 
+$script:formatRightNoWrap = New-Object System.Drawing.StringFormat($script:formatRight)
+$script:formatRightNoWrap.FormatFlags = [System.Drawing.StringFormatFlags]([int]$script:formatRight.FormatFlags -bor [int][System.Drawing.StringFormatFlags]::NoWrap)
+
 function Refresh-PrinterCache {
     param([switch]$Force)
     $ageSec = ([DateTime]::UtcNow - $script:printerCacheTime).TotalSeconds
@@ -390,6 +395,10 @@ function Get-CachedFontSet {
         KOTNote      = New-Object System.Drawing.Font($key, 11.5, [System.Drawing.FontStyle]::Bold)
         KOTMetaLabel = New-Object System.Drawing.Font($key, 11.5, [System.Drawing.FontStyle]::Bold)
         KOTMetaValue = New-Object System.Drawing.Font($key, 11.0, [System.Drawing.FontStyle]::Regular)
+        Bill58Item      = New-Object System.Drawing.Font($key, 8.5, [System.Drawing.FontStyle]::Regular)
+        Bill58Header    = New-Object System.Drawing.Font($key, 7.0, [System.Drawing.FontStyle]::Bold)
+        Bill58Small     = New-Object System.Drawing.Font($key, 7.0, [System.Drawing.FontStyle]::Regular)
+        Bill58SmallBold = New-Object System.Drawing.Font($key, 7.5, [System.Drawing.FontStyle]::Bold)
         Header11     = New-Object System.Drawing.Font($key, 11.0, [System.Drawing.FontStyle]::Bold)
     }
     $script:fontCache[$key] = $fs
@@ -502,6 +511,7 @@ function Invoke-ReceiptPrint {
         [string]$CustomerAddress = "",
         [string]$BillSlogan = "",
         [string]$LogoPath = "",
+        [string]$PaperSize = "",
         [bool]$AutoCut = $false,
         [bool]$IsKOT = $false,
         [switch]$SilentDaemon,
@@ -794,6 +804,10 @@ if ($resolvedPrinter -and $script:printerPaperWidthCache.ContainsKey($resolvedPr
         $script:printerPaperWidthCache[$resolvedPrinter] = $targetPaperW
     }
 }
+$explicitPaperSize = if ($PaperSize) { $PaperSize.Trim() } else { "" }
+if ($explicitPaperSize -match '^58' -and $targetPaperW -gt 192) {
+    $targetPaperW = 192
+}
 
 $printDoc.DefaultPageSettings.PaperSize = New-Object System.Drawing.Printing.PaperSize("CustomReceipt", $targetPaperW, $estimatedHeight)
 $printDoc.DefaultPageSettings.Margins = New-Object System.Drawing.Printing.Margins(0, 0, 0, 0)
@@ -801,6 +815,7 @@ $printDoc.DefaultPageSettings.Margins = New-Object System.Drawing.Printing.Margi
 $formatLeft   = $script:formatLeft
 $formatCenter = $script:formatCenter
 $formatRight  = $script:formatRight
+$formatRightNoWrap = $script:formatRightNoWrap
 $printState   = @{ Drawn = 0; Error = $null }
 
 $printDoc.add_PrintPage({
@@ -829,8 +844,32 @@ $printDoc.add_PrintPage({
     $rightMargin = 1
     $contentWidth = $paperWidth - ($margin + $rightMargin)
 
-    # Column widths for item table & summary rows utilizing full printable width (responsive for 58mm & 80mm)
-    if ($contentWidth -lt 235) {
+    # Determine 58mm vs 80mm bill layout (explicit config overrides driver width; empty falls back to auto-detect)
+    if ($explicitPaperSize -match '^58') {
+        $is58mm = $true
+        if ($contentWidth -gt 192) { $contentWidth = 192 }
+    } elseif ($explicitPaperSize -match '^80') {
+        $is58mm = $false
+    } else {
+        $is58mm = ($contentWidth -lt 235)
+    }
+    $is58mmBill = ($is58mm -and -not $isKOT)
+
+    # Column widths for item table & summary rows utilizing full printable width (58mm drops "No." column; 80mm unchanged)
+    if ($is58mmBill) {
+        $colNoWidth = 0
+        if ($contentWidth -lt 180) {
+            $colQtyWidth = 20
+            $colPriceWidth = 36
+            $colAmountWidth = 42
+        } else {
+            $colQtyWidth = 22
+            $colPriceWidth = 38
+            $colAmountWidth = 44
+        }
+        $colItemWidth = [Math]::Max(52, $contentWidth - ($colQtyWidth + $colPriceWidth + $colAmountWidth))
+        $summaryAmountWidth = [Math]::Max(70, [int][Math]::Round($contentWidth * 0.40))
+    } elseif ($is58mm) {
         $colNoWidth = [Math]::Max(20, [int][Math]::Round($contentWidth * 0.11))
         $colQtyWidth = [Math]::Max(22, [int][Math]::Round($contentWidth * 0.12))
         $colPriceWidth = [Math]::Max(36, [int][Math]::Round($contentWidth * 0.19))
@@ -845,6 +884,12 @@ $printDoc.add_PrintPage({
         $colItemWidth = [Math]::Max(60, $contentWidth - ($colNoWidth + $colQtyWidth + $colPriceWidth + $colAmountWidth))
         $summaryAmountWidth = 98
     }
+    $billHdrFont      = if ($is58mmBill) { $fontSet.Bill58Header }    else { $fontLabelSmall }
+    $billItemFont     = if ($is58mmBill) { $fontSet.Bill58Item }      else { $fontItem }
+    $billItemNumFont  = if ($is58mmBill) { $fontSet.Bill58Small }     else { $fontItem }
+    $billSumLabelFont = if ($is58mmBill) { $fontSet.Bill58SmallBold } else { $fontLabelSmall }
+    $billSumValFont   = if ($is58mmBill) { $fontSet.Bill58Small }     else { $fontValueSmall }
+    $billNumFmt       = if ($is58mmBill) { $formatRightNoWrap }       else { $formatRight }
     $summaryLabelWidth = $contentWidth - $summaryAmountWidth
     $billItemSerialNo = 0
 
@@ -1456,32 +1501,34 @@ $printDoc.add_PrintPage({
             continue
         }
 
-        # 8. Item Table Header: "No. Item Qty Price Amount" in BOLD
+        # 8. Item Table Header: "No. Item Qty Price Amount" in BOLD (58mm omits "No." column)
         if ($trimmed -match '^(?:No\.?\s+)?Item\s+Qty\s+Price\s+Amount' -or $trimmed -match '^(?:NO\.?\s+)?ITEM\s+QTY\s+PRICE\s+AMOUNT') {
             $seenItemTable = $true
             $passedItemHeader = $true
             $billItemSerialNo = 0
-            $lineHeight = $fontLabelSmall.GetHeight($e.Graphics) + 3
+            $lineHeight = $billHdrFont.GetHeight($e.Graphics) + 3
             
-            # No. Header (Bold, Left-aligned)
-            $rectNo = New-Object System.Drawing.RectangleF([float]$margin, [float]$y, [float]$colNoWidth, [float]$lineHeight)
-            $e.Graphics.DrawString("No.", $fontLabelSmall, $brush, $rectNo, $formatLeft)
+            if (-not $is58mmBill) {
+                # No. Header (Bold, Left-aligned)
+                $rectNo = New-Object System.Drawing.RectangleF([float]$margin, [float]$y, [float]$colNoWidth, [float]$lineHeight)
+                $e.Graphics.DrawString("No.", $billHdrFont, $brush, $rectNo, $formatLeft)
+            }
             
             # Item Header (Bold, Left-aligned)
             $rectItem = New-Object System.Drawing.RectangleF([float]($margin + $colNoWidth), [float]$y, [float]$colItemWidth, [float]$lineHeight)
-            $e.Graphics.DrawString("Item", $fontLabelSmall, $brush, $rectItem, $formatLeft)
+            $e.Graphics.DrawString("Item", $billHdrFont, $brush, $rectItem, $formatLeft)
             
             # Qty Header (Bold, Right-aligned)
             $rectQty = New-Object System.Drawing.RectangleF([float]($margin + $colNoWidth + $colItemWidth), [float]$y, [float]$colQtyWidth, [float]$lineHeight)
-            $e.Graphics.DrawString("Qty", $fontLabelSmall, $brush, $rectQty, $formatRight)
+            $e.Graphics.DrawString("Qty", $billHdrFont, $brush, $rectQty, $billNumFmt)
             
             # Price Header (Bold, Right-aligned)
             $rectPrice = New-Object System.Drawing.RectangleF([float]($margin + $colNoWidth + $colItemWidth + $colQtyWidth), [float]$y, [float]$colPriceWidth, [float]$lineHeight)
-            $e.Graphics.DrawString("Price", $fontLabelSmall, $brush, $rectPrice, $formatRight)
+            $e.Graphics.DrawString("Price", $billHdrFont, $brush, $rectPrice, $billNumFmt)
             
             # Amount Header (Bold, Right-aligned)
             $rectAmount = New-Object System.Drawing.RectangleF([float]($margin + $colNoWidth + $colItemWidth + $colQtyWidth + $colPriceWidth), [float]$y, [float]$colAmountWidth, [float]$lineHeight)
-            $e.Graphics.DrawString("Amount", $fontLabelSmall, $brush, $rectAmount, $formatRight)
+            $e.Graphics.DrawString("Amount", $billHdrFont, $brush, $rectAmount, $billNumFmt)
             
             $y += $lineHeight
             continue
@@ -1507,29 +1554,31 @@ $printDoc.add_PrintPage({
                 $i++
             }
             
-            $lineHeight = $fontItem.GetHeight($e.Graphics) + 2
-            $itemMeasured = $e.Graphics.MeasureString($itemName, $fontItem, [int]$colItemWidth, $formatLeft)
+            $lineHeight = $billItemFont.GetHeight($e.Graphics) + 2
+            $itemMeasured = $e.Graphics.MeasureString($itemName, $billItemFont, [int]$colItemWidth, $formatLeft)
             $rowHeight = [Math]::Max($lineHeight, $itemMeasured.Height)
             
-            # Sr. No. (left-aligned)
-            $rectNo = New-Object System.Drawing.RectangleF([float]$margin, [float]$y, [float]$colNoWidth, [float]$lineHeight)
-            $e.Graphics.DrawString("$billItemSerialNo", $fontItem, $brush, $rectNo, $formatLeft)
+            if (-not $is58mmBill) {
+                # Sr. No. (left-aligned)
+                $rectNo = New-Object System.Drawing.RectangleF([float]$margin, [float]$y, [float]$colNoWidth, [float]$lineHeight)
+                $e.Graphics.DrawString("$billItemSerialNo", $billItemFont, $brush, $rectNo, $formatLeft)
+            }
             
-            # Item Name (left-aligned)
+            # Item Name (left-aligned, wraps strictly inside $colItemWidth)
             $rectItem = New-Object System.Drawing.RectangleF([float]($margin + $colNoWidth), [float]$y, [float]$colItemWidth, [float]$rowHeight)
-            $e.Graphics.DrawString($itemName, $fontItem, $brush, $rectItem, $formatLeft)
+            $e.Graphics.DrawString($itemName, $billItemFont, $brush, $rectItem, $formatLeft)
             
             # Qty (right-aligned)
             $rectQty = New-Object System.Drawing.RectangleF([float]($margin + $colNoWidth + $colItemWidth), [float]$y, [float]$colQtyWidth, [float]$lineHeight)
-            $e.Graphics.DrawString($qty, $fontItem, $brush, $rectQty, $formatRight)
+            $e.Graphics.DrawString($qty, $billItemNumFont, $brush, $rectQty, $billNumFmt)
             
             # Price (right-aligned)
             $rectPrice = New-Object System.Drawing.RectangleF([float]($margin + $colNoWidth + $colItemWidth + $colQtyWidth), [float]$y, [float]$colPriceWidth, [float]$lineHeight)
-            $e.Graphics.DrawString($price, $fontItem, $brush, $rectPrice, $formatRight)
+            $e.Graphics.DrawString($price, $billItemNumFont, $brush, $rectPrice, $billNumFmt)
             
             # Amount (right-aligned)
             $rectAmount = New-Object System.Drawing.RectangleF([float]($margin + $colNoWidth + $colItemWidth + $colQtyWidth + $colPriceWidth), [float]$y, [float]$colAmountWidth, [float]$lineHeight)
-            $e.Graphics.DrawString($amount, $fontItem, $brush, $rectAmount, $formatRight)
+            $e.Graphics.DrawString($amount, $billItemNumFont, $brush, $rectAmount, $billNumFmt)
             
             $y += $rowHeight
             continue
@@ -1546,13 +1595,13 @@ $printDoc.add_PrintPage({
                 $amt = "Rs. " + ($amt -replace '^Rs\.?\s*', '')
             }
             
-            $lineHeight = $fontLabelSmall.GetHeight($e.Graphics) + 2
+            $lineHeight = $billSumLabelFont.GetHeight($e.Graphics) + 2
             
             $rectLeft = New-Object System.Drawing.RectangleF([float]$margin, [float]$y, [float]$summaryLabelWidth, [float]$lineHeight)
-            $e.Graphics.DrawString($label, $fontLabelSmall, $brush, $rectLeft, $formatLeft)
+            $e.Graphics.DrawString($label, $billSumLabelFont, $brush, $rectLeft, $formatLeft)
             
             $rectRight = New-Object System.Drawing.RectangleF([float]($margin + $summaryLabelWidth), [float]$y, [float]$summaryAmountWidth, [float]$lineHeight)
-            $e.Graphics.DrawString($amt, $fontLabelSmall, $brush, $rectRight, $formatRight)
+            $e.Graphics.DrawString($amt, $billSumLabelFont, $brush, $rectRight, $billNumFmt)
             
             $y += $lineHeight
             continue
@@ -1573,20 +1622,20 @@ $printDoc.add_PrintPage({
             # Line 1: Total Qty (normalized label, left-aligned)
             $qtyVal = ($qtyPart -split ':\s*')[-1].Trim()
             $qtyLabel = "Total Qty: "
-            $lineHeight = $fontLabelSmall.GetHeight($e.Graphics) + 2
-            $labelSize = $e.Graphics.MeasureString($qtyLabel, $fontLabelSmall, [int]1000, $formatLeft)
-            $e.Graphics.DrawString($qtyLabel, $fontLabelSmall, $brush, [float]$margin, [float]$y, $formatLeft)
+            $lineHeight = $billSumLabelFont.GetHeight($e.Graphics) + 2
+            $labelSize = $e.Graphics.MeasureString($qtyLabel, $billSumLabelFont, [int]1000, $formatLeft)
+            $e.Graphics.DrawString($qtyLabel, $billSumLabelFont, $brush, [float]$margin, [float]$y, $formatLeft)
             $valX = $margin + $labelSize.Width
-            $e.Graphics.DrawString($qtyVal, $fontValueSmall, $brush, [float]$valX, [float]$y, $formatLeft)
+            $e.Graphics.DrawString($qtyVal, $billSumValFont, $brush, [float]$valX, [float]$y, $formatLeft)
             $y += $lineHeight
             
             # Line 2: Sub Total (on next line, full label left-aligned, amount right-aligned)
             $subLabel = "Sub Total:"
             $rectLeft = New-Object System.Drawing.RectangleF([float]$margin, [float]$y, [float]$summaryLabelWidth, [float]$lineHeight)
-            $e.Graphics.DrawString($subLabel, $fontLabelSmall, $brush, $rectLeft, $formatLeft)
+            $e.Graphics.DrawString($subLabel, $billSumLabelFont, $brush, $rectLeft, $formatLeft)
             
             $rectRight = New-Object System.Drawing.RectangleF([float]($margin + $summaryLabelWidth), [float]$y, [float]$summaryAmountWidth, [float]$lineHeight)
-            $e.Graphics.DrawString($amt, $fontValueSmall, $brush, $rectRight, $formatRight)
+            $e.Graphics.DrawString($amt, $billSumValFont, $brush, $rectRight, $billNumFmt)
             $y += $lineHeight
             continue
         }
@@ -1596,8 +1645,8 @@ $printDoc.add_PrintPage({
             $seenItemTable = $false
             $qtyVal = $matches[2].Trim()
             $qtyLabel = "Total Qty: "
-            $qLabFont = if ($isKOT) { $fontKOTMetaLabel } else { $fontLabelSmall }
-            $qValFont = if ($isKOT) { $fontKOTMetaValue } else { $fontValueSmall }
+            $qLabFont = if ($isKOT) { $fontKOTMetaLabel } else { $billSumLabelFont }
+            $qValFont = if ($isKOT) { $fontKOTMetaValue } else { $billSumValFont }
             $lineHeight = $qLabFont.GetHeight($e.Graphics) + 2
             $labelSize = $e.Graphics.MeasureString($qtyLabel, $qLabFont, [int]1000, $formatLeft)
             $e.Graphics.DrawString($qtyLabel, $qLabFont, $brush, [float]$margin, [float]$y, $formatLeft)
@@ -1615,13 +1664,13 @@ $printDoc.add_PrintPage({
                 $amt = "Rs. " + ($amt -replace '^(?:Rs\.?|Rs.)\s*', '')
             }
             $label = "Subtotal After Disc.:"
-            $lineHeight = $fontValueSmall.GetHeight($e.Graphics) + 2
+            $lineHeight = $billSumValFont.GetHeight($e.Graphics) + 2
             
             $rectLeft = New-Object System.Drawing.RectangleF([float]$margin, [float]$y, [float]$summaryLabelWidth, [float]$lineHeight)
-            $e.Graphics.DrawString($label, $fontValueSmall, $brush, $rectLeft, $formatLeft)
+            $e.Graphics.DrawString($label, $billSumValFont, $brush, $rectLeft, $formatLeft)
             
             $rectRight = New-Object System.Drawing.RectangleF([float]($margin + $summaryLabelWidth), [float]$y, [float]$summaryAmountWidth, [float]$lineHeight)
-            $e.Graphics.DrawString($amt, $fontValueSmall, $brush, $rectRight, $formatRight)
+            $e.Graphics.DrawString($amt, $billSumValFont, $brush, $rectRight, $billNumFmt)
             
             $y += $lineHeight
             continue
@@ -1639,13 +1688,13 @@ $printDoc.add_PrintPage({
             }
             
             $label = "Sub Total:"
-            $lineHeight = $fontLabelSmall.GetHeight($e.Graphics) + 2
+            $lineHeight = $billSumLabelFont.GetHeight($e.Graphics) + 2
             
             $rectLeft = New-Object System.Drawing.RectangleF([float]$margin, [float]$y, [float]$summaryLabelWidth, [float]$lineHeight)
-            $e.Graphics.DrawString($label, $fontLabelSmall, $brush, $rectLeft, $formatLeft)
+            $e.Graphics.DrawString($label, $billSumLabelFont, $brush, $rectLeft, $formatLeft)
             
             $rectRight = New-Object System.Drawing.RectangleF([float]($margin + $summaryLabelWidth), [float]$y, [float]$summaryAmountWidth, [float]$lineHeight)
-            $e.Graphics.DrawString($amt, $fontValueSmall, $brush, $rectRight, $formatRight)
+            $e.Graphics.DrawString($amt, $billSumValFont, $brush, $rectRight, $billNumFmt)
             
             $y += $lineHeight
             continue
@@ -1708,13 +1757,13 @@ $printDoc.add_PrintPage({
             }
             
             $amt = "Rs. " + ("{0:N2}" -f $amtVal)
-            $lineHeight = $fontValueSmall.GetHeight($e.Graphics) + 2
+            $lineHeight = $billSumValFont.GetHeight($e.Graphics) + 2
             
             $rectLeft = New-Object System.Drawing.RectangleF([float]$margin, [float]$y, [float]$summaryLabelWidth, [float]$lineHeight)
-            $e.Graphics.DrawString($label, $fontValueSmall, $brush, $rectLeft, $formatLeft)
+            $e.Graphics.DrawString($label, $billSumValFont, $brush, $rectLeft, $formatLeft)
             
             $rectRight = New-Object System.Drawing.RectangleF([float]($margin + $summaryLabelWidth), [float]$y, [float]$summaryAmountWidth, [float]$lineHeight)
-            $e.Graphics.DrawString($amt, $fontValueSmall, $brush, $rectRight, $formatRight)
+            $e.Graphics.DrawString($amt, $billSumValFont, $brush, $rectRight, $billNumFmt)
             
             $y += $lineHeight
             continue
@@ -1777,13 +1826,13 @@ $printDoc.add_PrintPage({
             }
             
             $amt = "Rs. " + ("{0:N2}" -f $amtVal)
-            $lineHeight = $fontValueSmall.GetHeight($e.Graphics) + 2
+            $lineHeight = $billSumValFont.GetHeight($e.Graphics) + 2
             
             $rectLeft = New-Object System.Drawing.RectangleF([float]$margin, [float]$y, [float]$summaryLabelWidth, [float]$lineHeight)
-            $e.Graphics.DrawString($label, $fontValueSmall, $brush, $rectLeft, $formatLeft)
+            $e.Graphics.DrawString($label, $billSumValFont, $brush, $rectLeft, $formatLeft)
             
             $rectRight = New-Object System.Drawing.RectangleF([float]($margin + $summaryLabelWidth), [float]$y, [float]$summaryAmountWidth, [float]$lineHeight)
-            $e.Graphics.DrawString($amt, $fontValueSmall, $brush, $rectRight, $formatRight)
+            $e.Graphics.DrawString($amt, $billSumValFont, $brush, $rectRight, $billNumFmt)
             
             $y += $lineHeight
             continue
@@ -1844,13 +1893,13 @@ $printDoc.add_PrintPage({
             }
             
             $amt = "Rs. " + ("{0:N2}" -f $amtVal)
-            $lineHeight = $fontValueSmall.GetHeight($e.Graphics) + 2
+            $lineHeight = $billSumValFont.GetHeight($e.Graphics) + 2
             
             $rectLeft = New-Object System.Drawing.RectangleF([float]$margin, [float]$y, [float]$summaryLabelWidth, [float]$lineHeight)
-            $e.Graphics.DrawString($label, $fontValueSmall, $brush, $rectLeft, $formatLeft)
+            $e.Graphics.DrawString($label, $billSumValFont, $brush, $rectLeft, $formatLeft)
             
             $rectRight = New-Object System.Drawing.RectangleF([float]($margin + $summaryLabelWidth), [float]$y, [float]$summaryAmountWidth, [float]$lineHeight)
-            $e.Graphics.DrawString($amt, $fontValueSmall, $brush, $rectRight, $formatRight)
+            $e.Graphics.DrawString($amt, $billSumValFont, $brush, $rectRight, $billNumFmt)
             
             $y += $lineHeight
             continue
@@ -1879,13 +1928,13 @@ $printDoc.add_PrintPage({
                 }
             }
             
-            $lineHeight = $fontValueSmall.GetHeight($e.Graphics) + 2
+            $lineHeight = $billSumValFont.GetHeight($e.Graphics) + 2
             
             $rectLeft = New-Object System.Drawing.RectangleF([float]$margin, [float]$y, [float]$summaryLabelWidth, [float]$lineHeight)
-            $e.Graphics.DrawString($label, $fontValueSmall, $brush, $rectLeft, $formatLeft)
+            $e.Graphics.DrawString($label, $billSumValFont, $brush, $rectLeft, $formatLeft)
             
             $rectRight = New-Object System.Drawing.RectangleF([float]($margin + $summaryLabelWidth), [float]$y, [float]$summaryAmountWidth, [float]$lineHeight)
-            $e.Graphics.DrawString($amt, $fontValueSmall, $brush, $rectRight, $formatRight)
+            $e.Graphics.DrawString($amt, $billSumValFont, $brush, $rectRight, $billNumFmt)
             
             $y += $lineHeight
             continue
@@ -1893,11 +1942,11 @@ $printDoc.add_PrintPage({
 
         # 9.1 Item wrap line (e.g. "Burger")
         if ($seenItemTable -and -not ($trimmed -match ':') -and -not ($trimmed -match '^[-=_*\u2500-\u257F\u2014\u2013]{3,}$') -and -not ($trimmed -match '(?i)^(Tot|Total|Sub|Discount|CGST|SGST|IGST|GST|Round|Grand|Final|Tax|Service|Delivery|Packaging|Container|Tip|Thank)')) {
-            $lineHeight = $fontItem.GetHeight($e.Graphics) + 2
-            $itemMeasured = $e.Graphics.MeasureString($trimmed, $fontItem, [int]$colItemWidth, $formatLeft)
+            $lineHeight = $billItemFont.GetHeight($e.Graphics) + 2
+            $itemMeasured = $e.Graphics.MeasureString($trimmed, $billItemFont, [int]$colItemWidth, $formatLeft)
             $rowHeight = [Math]::Max($lineHeight, $itemMeasured.Height)
-            $rectItem = New-Object System.Drawing.RectangleF([float]$margin, [float]$y, [float]$colItemWidth, [float]$rowHeight)
-            $e.Graphics.DrawString($trimmed, $fontItem, $brush, $rectItem, $formatLeft)
+            $rectItem = New-Object System.Drawing.RectangleF([float]($margin + $colNoWidth), [float]$y, [float]$colItemWidth, [float]$rowHeight)
+            $e.Graphics.DrawString($trimmed, $billItemFont, $brush, $rectItem, $formatLeft)
             $y += $rowHeight
             continue
         }
@@ -2096,7 +2145,7 @@ $printDoc.add_PrintPage({
         if (-not $Retried -and $_.Exception.Message -notmatch 'Skipped blank print') {
             # Cached printer may have been renamed/reconnected; refresh cache and retry once
             Refresh-PrinterCache -Force
-            return (Invoke-ReceiptPrint -FilePath $FilePath -PrinterName $PrinterName -FontFamily $FontFamily -FontSize $FontSize -RestaurantName $RestaurantName -InstagramHandle $InstagramHandle -CustomerAddress $CustomerAddress -BillSlogan $BillSlogan -LogoPath $LogoPath -AutoCut:$AutoCut -IsKOT:$IsKOT -SilentDaemon:$SilentDaemon -Retried)
+            return (Invoke-ReceiptPrint -FilePath $FilePath -PrinterName $PrinterName -FontFamily $FontFamily -FontSize $FontSize -RestaurantName $RestaurantName -InstagramHandle $InstagramHandle -CustomerAddress $CustomerAddress -BillSlogan $BillSlogan -LogoPath $LogoPath -PaperSize $PaperSize -AutoCut:$AutoCut -IsKOT:$IsKOT -SilentDaemon:$SilentDaemon -Retried)
         }
         if ($SilentDaemon) {
             throw "Print error: $_"
@@ -2165,6 +2214,7 @@ if ($Daemon) {
                 -CustomerAddress ([string]$req.customerAddress) `
                 -BillSlogan ([string]$req.billSlogan) `
                 -LogoPath ([string]$req.logoPath) `
+                -PaperSize ([string]$req.paperSize) `
                 -AutoCut ([bool]$req.autoCut) `
                 -IsKOT ([bool]$req.isKOT) `
                 -SilentDaemon
@@ -2191,6 +2241,7 @@ if ($Daemon) {
     -CustomerAddress $CustomerAddress `
     -BillSlogan $BillSlogan `
     -LogoPath $LogoPath `
+    -PaperSize $PaperSize `
     -AutoCut:([bool]$AutoCut) `
     -IsKOT:([bool]$IsKOT))
 
