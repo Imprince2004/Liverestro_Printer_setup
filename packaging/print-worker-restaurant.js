@@ -711,8 +711,133 @@ function detectNonDineInOrderType(content, contentData, job) {
   return null;
 }
 
-function resolveTargetPrintersForJob(job, content, contentData, isKitchenTicket, overrideConfig = null) {
+const deviceNameToPrinterIds = new Map();
+let cachedInstalledPrinters = [];
+let cachedInstalledPrintersTime = 0;
+
+function getInstalledWindowsPrinters(force = false) {
+  if (process.platform !== 'win32') return [];
+  const ageMs = Date.now() - cachedInstalledPrintersTime;
+  if (!force && cachedInstalledPrinters.length > 0 && ageMs < 60000) {
+    return cachedInstalledPrinters;
+  }
+  try {
+    const res = spawnSync('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden',
+      '-Command', 'Add-Type -AssemblyName System.Drawing; [System.Drawing.Printing.PrinterSettings]::InstalledPrinters | ForEach-Object { $_ }'
+    ], { windowsHide: true, encoding: 'utf8', timeout: 5000 });
+    if (res && res.status === 0 && res.stdout) {
+      cachedInstalledPrinters = res.stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      cachedInstalledPrintersTime = Date.now();
+    }
+  } catch (e) {}
+  return cachedInstalledPrinters;
+}
+
+function findExactInstalledPrinter(name, installedPrinters) {
+  const target = (name === undefined || name === null) ? '' : String(name).trim().toLowerCase();
+  if (!target || !Array.isArray(installedPrinters)) return null;
+  for (const p of installedPrinters) {
+    if (String(p || '').trim().toLowerCase() === target) {
+      return String(p).trim();
+    }
+  }
+  return null;
+}
+
+function resolveTargetPrintersForJob(job, content, contentData, isKitchenTicket, overrideConfig = null, installedPrinters = null) {
   const cfg = overrideConfig || config || {};
+  const installedList = Array.isArray(installedPrinters) ? installedPrinters : getInstalledWindowsPrinters();
+  const nonDineInType = detectNonDineInOrderType(content, contentData, job);
+  const ticketRole = isKitchenTicket
+    ? (nonDineInType ? `Kitchen (${nonDineInType} KOT) Printer` : 'Kitchen (KOT) Printer')
+    : (nonDineInType ? `Billing Printer (${nonDineInType})` : 'Billing Printer');
+
+  // Top-level job fields ONLY (never use content_data.printer_name or receipt text for routing)
+  const printerIdRaw = (job && job.printer_id !== undefined && job.printer_id !== null && String(job.printer_id).trim() !== '')
+    ? String(job.printer_id).trim()
+    : '';
+  const deviceNameRaw = (job && job.device_name !== undefined && job.device_name !== null && String(job.device_name).trim() !== '')
+    ? String(job.device_name).trim()
+    : '';
+  const printerLabel = (job && job.printer_name !== undefined && job.printer_name !== null && String(job.printer_name).trim() !== '')
+    ? String(job.printer_name).trim()
+    : '';
+
+  const buildUnlinkedError = () => {
+    const labelPart = printerLabel ? `"${printerLabel}"` : '"Unknown"';
+    const details = [];
+    if (printerIdRaw) details.push(`ID ${printerIdRaw}`);
+    if (deviceNameRaw) details.push(`device "${deviceNameRaw}"`);
+    return `No Windows printer linked to POS printer ${labelPart}${details.length ? ' (' + details.join(', ') + ')' : ''}.`;
+  };
+
+  // Step 1: Saved mapping from job.printer_id -> Windows printer (exact installed match)
+  const printerMap = (cfg.printer_map && typeof cfg.printer_map === 'object') ? cfg.printer_map : null;
+  if (printerIdRaw && printerMap && Object.prototype.hasOwnProperty.call(printerMap, printerIdRaw)) {
+    const mappedName = String(printerMap[printerIdRaw] || '').trim();
+    const matched = mappedName ? findExactInstalledPrinter(mappedName, installedList) : null;
+    if (matched) {
+      return {
+        targetPrinters: [{ printerName: matched, role: ticketRole }],
+        disabledByRule: false,
+        failed: false,
+        reason: 'mapping',
+        errorMessage: null,
+        nonDineInType
+      };
+    }
+    // Mapped printer is missing/uninstalled -> go directly to step 4 (fail; never fall back)
+    return {
+      targetPrinters: [],
+      disabledByRule: false,
+      failed: true,
+      reason: 'failed',
+      errorMessage: buildUnlinkedError(),
+      nonDineInType
+    };
+  }
+
+  // Step 2: Exact match of job.device_name against installed Windows printers (trim, ignore case, no partial match)
+  if (deviceNameRaw) {
+    const matched = findExactInstalledPrinter(deviceNameRaw, installedList);
+    if (matched) {
+      const k = matched.toLowerCase();
+      if (printerIdRaw) {
+        if (!deviceNameToPrinterIds.has(k)) {
+          deviceNameToPrinterIds.set(k, new Set());
+        }
+        const seenIds = deviceNameToPrinterIds.get(k);
+        if (seenIds.size > 0 && !seenIds.has(printerIdRaw)) {
+          console.warn(`[WARN] Multiple POS printer_ids (${Array.from(seenIds).join(', ')}, ${printerIdRaw}) resolved to the same Windows printer "${matched}" via device_name "${deviceNameRaw}". Add printer_map entries to separate them.`);
+        }
+        seenIds.add(printerIdRaw);
+      }
+      return {
+        targetPrinters: [{ printerName: matched, role: ticketRole }],
+        disabledByRule: false,
+        failed: false,
+        reason: 'device name',
+        errorMessage: null,
+        nonDineInType
+      };
+    }
+  }
+
+  // Step 4 (early): Job named a printer_id or device_name, but neither Step 1 nor Step 2 matched.
+  // Never fall back to printing on all ticked printers when the job names a printer.
+  if (printerIdRaw || deviceNameRaw) {
+    return {
+      targetPrinters: [],
+      disabledByRule: false,
+      failed: true,
+      reason: 'failed',
+      errorMessage: buildUnlinkedError(),
+      nonDineInType
+    };
+  }
+
+  // Step 3: No printer_id and no device_name -> use existing Bill / Dine KOT / T/P/D KOT tick boxes
   const targetPrinters = [];
   const addedTargets = new Set();
   const addTarget = (name, role) => {
@@ -725,7 +850,6 @@ function resolveTargetPrintersForJob(job, content, contentData, isKitchenTicket,
   };
 
   const hasExplicitRules = Array.isArray(cfg.bill_printers) || Array.isArray(cfg.kot_printers) || Array.isArray(cfg.non_dine_in_kot_printers);
-  const nonDineInType = detectNonDineInOrderType(content, contentData, job);
 
   if (hasExplicitRules) {
     const billPrinters = Array.isArray(cfg.bill_printers) ? cfg.bill_printers.filter(Boolean) : [];
@@ -739,9 +863,9 @@ function resolveTargetPrintersForJob(job, content, contentData, isKitchenTicket,
           for (const p of tpdKotPrinters) {
             addTarget(p, `Kitchen (${nonDineInType} KOT) Printer`);
           }
-          return { targetPrinters, disabledByRule: false, nonDineInType };
+          return { targetPrinters, disabledByRule: false, failed: false, reason: 'tick boxes', errorMessage: null, nonDineInType };
         }
-        return { targetPrinters: [], disabledByRule: true, nonDineInType };
+        return { targetPrinters: [], disabledByRule: true, failed: false, reason: 'tick boxes', errorMessage: null, nonDineInType };
       }
       // Dine-In KOT -> ONLY printers enabled for Dine-In KOT
       if (kotPrinters.length > 0) {
@@ -749,20 +873,19 @@ function resolveTargetPrintersForJob(job, content, contentData, isKitchenTicket,
           const isAlsoBill = billPrinters.some(b => String(b).trim().toLowerCase() === String(p).trim().toLowerCase());
           addTarget(p, isAlsoBill ? 'Counter / Dine-In KOT Printer' : 'Kitchen (Dine-In KOT) Printer');
         }
-        return { targetPrinters, disabledByRule: false, nonDineInType: null };
+        return { targetPrinters, disabledByRule: false, failed: false, reason: 'tick boxes', errorMessage: null, nonDineInType: null };
       }
-      return { targetPrinters: [], disabledByRule: true, nonDineInType: null };
+      return { targetPrinters: [], disabledByRule: true, failed: false, reason: 'tick boxes', errorMessage: null, nonDineInType: null };
     }
 
     // ALL Bills (Dine-In + Take Away / Parcel / Delivery / Pickup) -> ONLY Bill printers
-    // NEVER send a Bill to a T/P/D KOT-only Kitchen printer!
     if (billPrinters.length > 0) {
       for (const p of billPrinters) {
         addTarget(p, nonDineInType ? `Billing Printer (${nonDineInType})` : 'Billing Printer');
       }
-      return { targetPrinters, disabledByRule: false, nonDineInType };
+      return { targetPrinters, disabledByRule: false, failed: false, reason: 'tick boxes', errorMessage: null, nonDineInType };
     }
-    return { targetPrinters: [], disabledByRule: true, nonDineInType };
+    return { targetPrinters: [], disabledByRule: true, failed: false, reason: 'tick boxes', errorMessage: null, nonDineInType };
   }
 
   // Legacy config compatibility (configs without bill_printers / kot_printers / non_dine_in_kot_printers)
@@ -782,7 +905,7 @@ function resolveTargetPrintersForJob(job, content, contentData, isKitchenTicket,
   if (targetPrinters.length === 0) {
     addTarget(cfg.printer_name || 'default', isKitchenTicket ? 'Kitchen (KOT) Printer' : 'Billing Printer');
   }
-  return { targetPrinters, disabledByRule: false, nonDineInType };
+  return { targetPrinters, disabledByRule: false, failed: false, reason: 'tick boxes', errorMessage: null, nonDineInType };
 }
 
 function prewarmPrintDaemons() {
@@ -3590,9 +3713,19 @@ async function pollPrintJobs() {
         const isKitchenTicket = jobType === 'kot' || jobType === 'kitchen' || isKOT(content);
         console.log(`[INFO] Job ${job.job_id} detected as ${isKitchenTicket ? 'KOT' : 'BILL'} (server_type: ${job.job_type || 'unknown'})`);
 
-        // Resolve target printers using explicit per-printer rules (or legacy fallback)
-        const routing = resolveTargetPrintersForJob(job, content, contentData, isKitchenTicket);
+        // Resolve target printer: printer_map (by job.printer_id) -> exact device_name -> tick boxes -> fail
+        const installedList = getInstalledWindowsPrinters();
+        const routing = resolveTargetPrintersForJob(job, content, contentData, isKitchenTicket, null, installedList);
         const targetPrinters = routing.targetPrinters;
+        const chosenPrinterLog = routing.failed ? 'NONE' : (targetPrinters.map(t => t.printerName).join(', ') || 'NONE');
+        console.log(`[INFO] Route | job_id=${job.job_id} | job_type=${job.job_type || 'unknown'} | printer_id=${job.printer_id ?? 'null'} | printer_name=${job.printer_name ?? 'null'} | device_name=${job.device_name ?? 'null'} | windows_printer=${chosenPrinterLog} | reason=${routing.reason}`);
+
+        if (routing.failed) {
+          console.error(`[ERROR] ${routing.errorMessage}`);
+          failedJobRetries.delete(job.job_id);
+          markJobFailed(job.job_id, routing.errorMessage).catch(() => {});
+          return;
+        }
 
         if (routing.disabledByRule || targetPrinters.length === 0) {
           const scopeLabel = routing.nonDineInType ? `${routing.nonDineInType} ` : 'Dine-In ';
@@ -3712,7 +3845,7 @@ process.on('exit', () => {
   releaseLock();
 });
 
-export { formatKOT, formatBill, formatReceipt, wrapText, resolvePrinterForJob, resolveTargetPrintersForJob, detectNonDineInOrderType, isDuplicateContent, isKOT, extractServiceChargeInfo, formatTableDisplay, getNonDineInOrderType, extractJobLogDetails };
+export { formatKOT, formatBill, formatReceipt, wrapText, resolvePrinterForJob, resolveTargetPrintersForJob, findExactInstalledPrinter, detectNonDineInOrderType, isDuplicateContent, isKOT, extractServiceChargeInfo, formatTableDisplay, getNonDineInOrderType, extractJobLogDetails };
 
 const isMain = process.argv[1] && (process.argv[1].endsWith('print-worker-restaurant.js') || process.argv[1].endsWith('print-worker-restaurant'));
 if (isMain) {

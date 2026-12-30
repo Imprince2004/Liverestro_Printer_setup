@@ -16,8 +16,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCopyright("Copyright © 2026 LiveRestro POS Systems")]
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyFileVersion("1.5.0.0")]
 
 
 public class PrinterBridgeSetup : Form
@@ -52,6 +52,7 @@ public class PrinterBridgeSetup : Form
         public CheckBox ChkKot;
         public CheckBox ChkTpdKot;
         public ComboBox CmbPaperSize;
+        public TextBox TxtPosIds;
     }
     private System.Collections.Generic.Dictionary<string, PrinterRuleControls> printerRuleSelectors = new System.Collections.Generic.Dictionary<string, PrinterRuleControls>();
     private ToolTip printerToolTip = new ToolTip();
@@ -75,7 +76,7 @@ public class PrinterBridgeSetup : Form
     public PrinterBridgeSetup()
     {
         this.Text = "Printer Bridge Setup";
-        this.Size = new Size(500, 500);
+        this.Size = new Size(600, 525);
         this.FormBorderStyle = FormBorderStyle.FixedDialog;
         this.MaximizeBox = false;
         this.MinimizeBox = false;
@@ -109,17 +110,17 @@ public class PrinterBridgeSetup : Form
         
         btnCancel = new Button();
         btnCancel.Text = "Cancel";
-        btnCancel.Location = new Point(400, 12);
+        btnCancel.Location = new Point(500, 12);
         btnCancel.Click += (s, e) => this.Close();
         
         btnNext = new Button();
         btnNext.Text = "Next >";
-        btnNext.Location = new Point(315, 12);
+        btnNext.Location = new Point(415, 12);
         btnNext.Click += btnNext_Click;
         
         btnBack = new Button();
         btnBack.Text = "< Back";
-        btnBack.Location = new Point(230, 12);
+        btnBack.Location = new Point(330, 12);
         btnBack.Click += btnBack_Click;
         
         footerPanel.Controls.Add(btnCancel);
@@ -218,33 +219,40 @@ public class PrinterBridgeSetup : Form
 
         pnlPrintersList = new Panel();
         pnlPrintersList.Location = new Point(10, 178);
-        pnlPrintersList.Size = new Size(455, 92);
+        pnlPrintersList.Size = new Size(558, 98);
         pnlPrintersList.AutoScroll = true;
         pnlPrintersList.BorderStyle = BorderStyle.FixedSingle;
         pnlPrintersList.BackColor = Color.White;
 
+        Label lblTickNote = new Label();
+        lblTickNote.Text = "Tick boxes are used only for jobs that do not name a POS printer ID or device name.";
+        lblTickNote.Location = new Point(10, 279);
+        lblTickNote.Size = new Size(558, 16);
+        lblTickNote.Font = new Font("Segoe UI", 7.8f, FontStyle.Italic);
+        lblTickNote.ForeColor = Color.DimGray;
+
         Label lblSlogan = new Label();
         lblSlogan.Text = "Bill Slogan (Opt):";
-        lblSlogan.Location = new Point(10, 276);
+        lblSlogan.Location = new Point(10, 300);
         lblSlogan.AutoSize = true;
 
         txtBillSlogan = new TextBox();
-        txtBillSlogan.Location = new Point(130, 273);
-        txtBillSlogan.Size = new Size(335, 22);
+        txtBillSlogan.Location = new Point(130, 297);
+        txtBillSlogan.Size = new Size(438, 22);
 
         Label lblLogo = new Label();
         lblLogo.Text = "Bill Logo (Opt):";
-        lblLogo.Location = new Point(10, 304);
+        lblLogo.Location = new Point(10, 328);
         lblLogo.AutoSize = true;
 
         txtLogoPath = new TextBox();
-        txtLogoPath.Location = new Point(130, 301);
-        txtLogoPath.Size = new Size(255, 22);
+        txtLogoPath.Location = new Point(130, 325);
+        txtLogoPath.Size = new Size(358, 22);
         txtLogoPath.ReadOnly = true;
 
         btnBrowseLogo = new Button();
         btnBrowseLogo.Text = "Browse...";
-        btnBrowseLogo.Location = new Point(390, 300);
+        btnBrowseLogo.Location = new Point(493, 324);
         btnBrowseLogo.Size = new Size(75, 24);
         btnBrowseLogo.Click += (s, ev) => {
             using (OpenFileDialog ofd = new OpenFileDialog())
@@ -269,6 +277,7 @@ public class PrinterBridgeSetup : Form
         panelConfig.Controls.Add(lblValStatus);
         panelConfig.Controls.Add(lblPrintersHeader);
         panelConfig.Controls.Add(pnlPrintersList);
+        panelConfig.Controls.Add(lblTickNote);
         panelConfig.Controls.Add(lblSlogan);
         panelConfig.Controls.Add(txtBillSlogan);
         panelConfig.Controls.Add(lblLogo);
@@ -276,51 +285,150 @@ public class PrinterBridgeSetup : Form
         panelConfig.Controls.Add(btnBrowseLogo);
     }
 
+    private static System.Collections.Generic.HashSet<string> ParseJsonStringArrayField(string json, string fieldName)
+    {
+        var result = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrEmpty(json)) return result;
+        var m = System.Text.RegularExpressions.Regex.Match(json, "\"" + System.Text.RegularExpressions.Regex.Escape(fieldName) + "\"\\s*:\\s*\\[(.*?)\\]", System.Text.RegularExpressions.RegexOptions.Singleline);
+        if (!m.Success) return result;
+        foreach (System.Text.RegularExpressions.Match item in System.Text.RegularExpressions.Regex.Matches(m.Groups[1].Value, "\"((?:\\\\.|[^\"])*)\""))
+        {
+            string val = item.Groups[1].Value.Replace("\\\"", "\"").Replace("\\\\", "\\").Trim();
+            if (!string.IsNullOrEmpty(val)) result.Add(val);
+        }
+        return result;
+    }
+
+    private static System.Collections.Generic.Dictionary<string, string> ParseJsonStringMapField(string json, string fieldName)
+    {
+        var result = new System.Collections.Generic.Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrEmpty(json)) return result;
+        var m = System.Text.RegularExpressions.Regex.Match(json, "\"" + System.Text.RegularExpressions.Regex.Escape(fieldName) + "\"\\s*:\\s*\\{(.*?)\\}", System.Text.RegularExpressions.RegexOptions.Singleline);
+        if (!m.Success) return result;
+        foreach (System.Text.RegularExpressions.Match pair in System.Text.RegularExpressions.Regex.Matches(m.Groups[1].Value, "\"((?:\\\\.|[^\"])*)\"\\s*:\\s*\"((?:\\\\.|[^\"])*)\""))
+        {
+            string k = pair.Groups[1].Value.Replace("\\\"", "\"").Replace("\\\\", "\\").Trim();
+            string v = pair.Groups[2].Value.Replace("\\\"", "\"").Replace("\\\\", "\\").Trim();
+            if (!string.IsNullOrEmpty(k)) result[k] = v;
+        }
+        return result;
+    }
+
+    private static string ParseJsonStringField(string json, string fieldName)
+    {
+        if (string.IsNullOrEmpty(json)) return "";
+        var m = System.Text.RegularExpressions.Regex.Match(json, "\"" + System.Text.RegularExpressions.Regex.Escape(fieldName) + "\"\\s*:\\s*\"((?:\\\\.|[^\"])*)\"");
+        if (!m.Success) return "";
+        return m.Groups[1].Value.Replace("\\\"", "\"").Replace("\\\\", "\\");
+    }
+
+    private bool ValidateAndBuildPrinterMap(out System.Collections.Generic.Dictionary<string, string> map, out string errorMsg)
+    {
+        map = new System.Collections.Generic.Dictionary<string, string>();
+        errorMsg = "";
+        foreach (var kv in printerRuleSelectors)
+        {
+            string pName = kv.Key;
+            PrinterRuleControls rules = kv.Value;
+            string raw = (rules.TxtPosIds != null) ? rules.TxtPosIds.Text : "";
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+
+            string[] tokens = raw.Split(new char[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string tok in tokens)
+            {
+                string trimmed = tok.Trim();
+                if (string.IsNullOrEmpty(trimmed)) continue;
+                var m = System.Text.RegularExpressions.Regex.Match(trimmed, "^([A-Za-z0-9_]+)");
+                if (!m.Success) continue;
+                string posId = m.Groups[1].Value.Trim();
+                if (map.ContainsKey(posId) && !string.Equals(map[posId], pName, StringComparison.OrdinalIgnoreCase))
+                {
+                    errorMsg = string.Format("POS printer ID \"{0}\" is linked to both \"{1}\" and \"{2}\".\r\nEach POS printer ID must link to only one Windows printer.", posId, map[posId], pName);
+                    return false;
+                }
+                map[posId] = pName;
+            }
+        }
+        return true;
+    }
+
     private void PopulatePrinters()
     {
         pnlPrintersList.Controls.Clear();
         printerRuleSelectors.Clear();
 
+        // Load existing settings if updating an installed restaurant PC
+        string existingJson = "";
+        string existingCfgPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Printer Bridge", "print-worker-config.json");
+        if (File.Exists(existingCfgPath))
+        {
+            try { existingJson = File.ReadAllText(existingCfgPath); } catch { existingJson = ""; }
+        }
+        var oldBillPrinters = ParseJsonStringArrayField(existingJson, "bill_printers");
+        var oldKotPrinters = ParseJsonStringArrayField(existingJson, "kot_printers");
+        var oldTpdPrinters = ParseJsonStringArrayField(existingJson, "non_dine_in_kot_printers");
+        var oldPaperSizes = ParseJsonStringMapField(existingJson, "printer_paper_sizes");
+        var oldPrinterMap = ParseJsonStringMapField(existingJson, "printer_map");
+        bool hasOldRoleLists = oldBillPrinters.Count > 0 || oldKotPrinters.Count > 0 || oldTpdPrinters.Count > 0;
+        if (txtBillSlogan != null && string.IsNullOrEmpty(txtBillSlogan.Text))
+        {
+            string oldSlogan = ParseJsonStringField(existingJson, "bill_slogan");
+            if (!string.IsNullOrEmpty(oldSlogan)) txtBillSlogan.Text = oldSlogan;
+        }
+        if (txtLogoPath != null && string.IsNullOrEmpty(txtLogoPath.Text))
+        {
+            string oldLogo = ParseJsonStringField(existingJson, "logo_path");
+            if (!string.IsNullOrEmpty(oldLogo) && File.Exists(oldLogo)) txtLogoPath.Text = oldLogo;
+        }
+
         // Column header strip inside the scrollable panel
         Label hdrPrinter = new Label();
         hdrPrinter.Text = "Printer";
-        hdrPrinter.Location = new Point(8, 3);
-        hdrPrinter.Size = new Size(154, 16);
+        hdrPrinter.Location = new Point(6, 3);
+        hdrPrinter.Size = new Size(134, 16);
         hdrPrinter.Font = new Font("Segoe UI", 7.5f, FontStyle.Bold);
         hdrPrinter.ForeColor = Color.DimGray;
         pnlPrintersList.Controls.Add(hdrPrinter);
 
         Label hdrBill = new Label();
         hdrBill.Text = "Bill";
-        hdrBill.Location = new Point(168, 3);
-        hdrBill.Size = new Size(44, 16);
+        hdrBill.Location = new Point(144, 3);
+        hdrBill.Size = new Size(40, 16);
         hdrBill.Font = new Font("Segoe UI", 7.5f, FontStyle.Bold);
         hdrBill.ForeColor = Color.DimGray;
         pnlPrintersList.Controls.Add(hdrBill);
 
         Label hdrKot = new Label();
         hdrKot.Text = "Dine KOT";
-        hdrKot.Location = new Point(214, 3);
-        hdrKot.Size = new Size(54, 16);
+        hdrKot.Location = new Point(186, 3);
+        hdrKot.Size = new Size(50, 16);
         hdrKot.Font = new Font("Segoe UI", 7.5f, FontStyle.Bold);
         hdrKot.ForeColor = Color.DimGray;
         pnlPrintersList.Controls.Add(hdrKot);
 
         Label hdrTpd = new Label();
         hdrTpd.Text = "T/P/D KOT";
-        hdrTpd.Location = new Point(272, 3);
-        hdrTpd.Size = new Size(78, 16);
+        hdrTpd.Location = new Point(239, 3);
+        hdrTpd.Size = new Size(72, 16);
         hdrTpd.Font = new Font("Segoe UI", 7.5f, FontStyle.Bold);
         hdrTpd.ForeColor = Color.DimGray;
         pnlPrintersList.Controls.Add(hdrTpd);
 
         Label hdrPaper = new Label();
         hdrPaper.Text = "Paper";
-        hdrPaper.Location = new Point(356, 3);
-        hdrPaper.Size = new Size(68, 16);
+        hdrPaper.Location = new Point(314, 3);
+        hdrPaper.Size = new Size(60, 16);
         hdrPaper.Font = new Font("Segoe UI", 7.5f, FontStyle.Bold);
         hdrPaper.ForeColor = Color.DimGray;
         pnlPrintersList.Controls.Add(hdrPaper);
+
+        Label hdrPosIds = new Label();
+        hdrPosIds.Text = "POS IDs (e.g. 91 - Chinese)";
+        hdrPosIds.Location = new Point(380, 3);
+        hdrPosIds.Size = new Size(155, 16);
+        hdrPosIds.Font = new Font("Segoe UI", 7.5f, FontStyle.Bold);
+        hdrPosIds.ForeColor = Color.DimGray;
+        pnlPrintersList.Controls.Add(hdrPosIds);
 
         int yPos = 22;
         try
@@ -334,56 +442,74 @@ public class PrinterBridgeSetup : Form
 
                 Label lblName = new Label();
                 lblName.Text = p;
-                lblName.Location = new Point(8, yPos + 3);
-                lblName.Size = new Size(156, 20);
-                lblName.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+                lblName.Location = new Point(6, yPos + 3);
+                lblName.Size = new Size(134, 20);
+                lblName.Font = new Font("Segoe UI", 8.2f, FontStyle.Regular);
                 lblName.AutoEllipsis = true;
                 printerToolTip.SetToolTip(lblName, p);
 
                 CheckBox chkBill = new CheckBox();
                 chkBill.Text = "Bill";
-                chkBill.Location = new Point(168, yPos);
-                chkBill.Size = new Size(44, 22);
-                chkBill.Font = new Font("Segoe UI", 8.0f, FontStyle.Regular);
-                chkBill.Checked = !isVirtual;
-                printerToolTip.SetToolTip(chkBill, "Print Bills (Dine-In, Take Away, Parcel, Delivery, Pickup)");
+                chkBill.Location = new Point(144, yPos);
+                chkBill.Size = new Size(42, 22);
+                chkBill.Font = new Font("Segoe UI", 7.8f, FontStyle.Regular);
+                chkBill.Checked = hasOldRoleLists ? oldBillPrinters.Contains(p) : !isVirtual;
+                printerToolTip.SetToolTip(chkBill, "Used only when job has no POS printer ID or device name");
 
                 CheckBox chkKot = new CheckBox();
                 chkKot.Text = "KOT";
-                chkKot.Location = new Point(214, yPos);
-                chkKot.Size = new Size(52, 22);
-                chkKot.Font = new Font("Segoe UI", 8.0f, FontStyle.Regular);
-                chkKot.Checked = !isVirtual;
-                printerToolTip.SetToolTip(chkKot, "Print Dine-In KOT");
+                chkKot.Location = new Point(186, yPos);
+                chkKot.Size = new Size(49, 22);
+                chkKot.Font = new Font("Segoe UI", 7.8f, FontStyle.Regular);
+                chkKot.Checked = hasOldRoleLists ? oldKotPrinters.Contains(p) : !isVirtual;
+                printerToolTip.SetToolTip(chkKot, "Used only when job has no POS printer ID or device name");
 
                 CheckBox chkTpd = new CheckBox();
                 chkTpd.Text = "KOT Only";
-                chkTpd.Location = new Point(272, yPos);
-                chkTpd.Size = new Size(78, 22);
-                chkTpd.Font = new Font("Segoe UI", 8.0f, FontStyle.Regular);
-                chkTpd.Checked = !isVirtual;
-                printerToolTip.SetToolTip(chkTpd, "Take Away / Parcel / Delivery / Pickup KOT ONLY (No Bill)");
+                chkTpd.Location = new Point(239, yPos);
+                chkTpd.Size = new Size(72, 22);
+                chkTpd.Font = new Font("Segoe UI", 7.8f, FontStyle.Regular);
+                chkTpd.Checked = hasOldRoleLists ? oldTpdPrinters.Contains(p) : !isVirtual;
+                printerToolTip.SetToolTip(chkTpd, "Used only when job has no POS printer ID or device name");
 
                 ComboBox cmbPaper = new ComboBox();
                 cmbPaper.DropDownStyle = ComboBoxStyle.DropDownList;
                 cmbPaper.Items.AddRange(new object[] { "80mm", "58mm" });
-                cmbPaper.SelectedIndex = 0;
-                cmbPaper.Location = new Point(356, yPos + 1);
-                cmbPaper.Size = new Size(66, 22);
-                cmbPaper.Font = new Font("Segoe UI", 8.0f, FontStyle.Regular);
+                string oldSize;
+                cmbPaper.SelectedIndex = (oldPaperSizes.TryGetValue(p, out oldSize) && oldSize.StartsWith("58", StringComparison.OrdinalIgnoreCase)) ? 1 : 0;
+                cmbPaper.Location = new Point(314, yPos + 1);
+                cmbPaper.Size = new Size(60, 22);
+                cmbPaper.Font = new Font("Segoe UI", 7.8f, FontStyle.Regular);
                 printerToolTip.SetToolTip(cmbPaper, "Paper size for bill formatting (58mm = 2-inch, 80mm = 3-inch)");
+
+                var existingIdsForPrinter = new System.Collections.Generic.List<string>();
+                foreach (var mkv in oldPrinterMap)
+                {
+                    if (string.Equals(mkv.Value, p, StringComparison.OrdinalIgnoreCase))
+                    {
+                        existingIdsForPrinter.Add(mkv.Key);
+                    }
+                }
+                TextBox txtPosIds = new TextBox();
+                txtPosIds.Location = new Point(380, yPos + 1);
+                txtPosIds.Size = new Size(150, 22);
+                txtPosIds.Font = new Font("Segoe UI", 8.0f, FontStyle.Regular);
+                txtPosIds.Text = string.Join(", ", existingIdsForPrinter.ToArray());
+                printerToolTip.SetToolTip(txtPosIds, "Comma-separated POS printer IDs, optional label allowed (e.g. 91 - Chinese, 95)");
 
                 PrinterRuleControls rules = new PrinterRuleControls();
                 rules.ChkBill = chkBill;
                 rules.ChkKot = chkKot;
                 rules.ChkTpdKot = chkTpd;
                 rules.CmbPaperSize = cmbPaper;
+                rules.TxtPosIds = txtPosIds;
 
                 pnlPrintersList.Controls.Add(lblName);
                 pnlPrintersList.Controls.Add(chkBill);
                 pnlPrintersList.Controls.Add(chkKot);
                 pnlPrintersList.Controls.Add(chkTpd);
                 pnlPrintersList.Controls.Add(cmbPaper);
+                pnlPrintersList.Controls.Add(txtPosIds);
                 printerRuleSelectors[p] = rules;
 
                 yPos += 25;
@@ -536,6 +662,16 @@ public class PrinterBridgeSetup : Form
 
     private void btnNext_Click(object sender, EventArgs e)
     {
+        if (currentStep == 2)
+        {
+            System.Collections.Generic.Dictionary<string, string> checkMap;
+            string mapError;
+            if (!ValidateAndBuildPrinterMap(out checkMap, out mapError))
+            {
+                MessageBox.Show(mapError, "Duplicate POS Printer ID", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+        }
         if (currentStep < 3)
         {
             ShowStep(currentStep + 1);
@@ -845,6 +981,8 @@ public class PrinterBridgeSetup : Form
             System.Collections.Generic.List<string> kotPrinters = new System.Collections.Generic.List<string>();
             System.Collections.Generic.List<string> tpdKotPrinters = new System.Collections.Generic.List<string>();
             System.Collections.Generic.Dictionary<string, string> printerPaperSizes = new System.Collections.Generic.Dictionary<string, string>();
+            System.Collections.Generic.Dictionary<string, string> printerMap = new System.Collections.Generic.Dictionary<string, string>();
+            string mapErr = "";
             string selectedBill = "";
             string selectedKot = "";
             bool kotPrintToBoth = false;
@@ -855,6 +993,7 @@ public class PrinterBridgeSetup : Form
                 if (txtBillSlogan != null) billSlogan = txtBillSlogan.Text.Trim();
                 if (txtLogoPath != null) sourceLogoPath = txtLogoPath.Text.Trim();
                 totalDetectedPrinters = printerRuleSelectors.Count;
+                ValidateAndBuildPrinterMap(out printerMap, out mapErr);
                 foreach (var kv in printerRuleSelectors)
                 {
                     string pName = kv.Key;
@@ -893,20 +1032,35 @@ public class PrinterBridgeSetup : Form
             string existingInsta = "";
             string existingBar = "";
             string existingDelivery = "";
+            bool existingDisableRawCut = false;
             string cfgFile = Path.Combine(appDir, "print-worker-config.json");
             if (File.Exists(cfgFile))
             {
                 try
                 {
                     string oldJson = File.ReadAllText(cfgFile);
-                    var mRest = System.Text.RegularExpressions.Regex.Match(oldJson, "\"restaurant_name\"\\s*:\\s*\"([^\"]*)\"");
-                    if (mRest.Success) existingRestName = mRest.Groups[1].Value;
-                    var mInsta = System.Text.RegularExpressions.Regex.Match(oldJson, "\"instagram_handle\"\\s*:\\s*\"([^\"]*)\"");
-                    if (mInsta.Success) existingInsta = mInsta.Groups[1].Value;
-                    var mBar = System.Text.RegularExpressions.Regex.Match(oldJson, "\"bar_printer_name\"\\s*:\\s*\"([^\"]*)\"");
-                    if (mBar.Success) existingBar = mBar.Groups[1].Value;
-                    var mDel = System.Text.RegularExpressions.Regex.Match(oldJson, "\"delivery_printer_name\"\\s*:\\s*\"([^\"]*)\"");
-                    if (mDel.Success) existingDelivery = mDel.Groups[1].Value;
+                    existingRestName = ParseJsonStringField(oldJson, "restaurant_name");
+                    existingInsta = ParseJsonStringField(oldJson, "instagram_handle");
+                    existingBar = ParseJsonStringField(oldJson, "bar_printer_name");
+                    existingDelivery = ParseJsonStringField(oldJson, "delivery_printer_name");
+                    if (System.Text.RegularExpressions.Regex.IsMatch(oldJson, "\"disable_raw_cut\"\\s*:\\s*true"))
+                    {
+                        existingDisableRawCut = true;
+                    }
+                    // Preserve any saved printer_paper_sizes / printer_map entries for printers not currently attached
+                    var oldPaperSizesSaved = ParseJsonStringMapField(oldJson, "printer_paper_sizes");
+                    foreach (var kv in oldPaperSizesSaved)
+                    {
+                        if (!printerPaperSizes.ContainsKey(kv.Key)) printerPaperSizes[kv.Key] = kv.Value;
+                    }
+                    var oldMapSaved = ParseJsonStringMapField(oldJson, "printer_map");
+                    foreach (var kv in oldMapSaved)
+                    {
+                        if (!printerMap.ContainsKey(kv.Key) && !printerRuleSelectors.ContainsKey(kv.Value))
+                        {
+                            printerMap[kv.Key] = kv.Value;
+                        }
+                    }
                 }
                 catch {}
             }
@@ -918,13 +1072,17 @@ public class PrinterBridgeSetup : Form
                 {
                     string ext = Path.GetExtension(sourceLogoPath);
                     savedLogoPath = Path.Combine(appDir, "logo" + ext);
-                    File.Copy(sourceLogoPath, savedLogoPath, true);
+                    if (!string.Equals(Path.GetFullPath(sourceLogoPath), Path.GetFullPath(savedLogoPath), StringComparison.OrdinalIgnoreCase))
+                    {
+                        File.Copy(sourceLogoPath, savedLogoPath, true);
+                    }
                 }
                 catch { savedLogoPath = ""; }
             }
 
+            string disableRawCutLine = existingDisableRawCut ? "  \"disable_raw_cut\": true,\r\n" : "";
             string configJson = string.Format(
-                "{{\r\n  \"api_url\": \"https://pos.liverestro.com/api/v1\",\r\n  \"printer_token\": \"{0}\",\r\n  \"restaurant_id\": {1},\r\n  \"restaurant_name\": \"{2}\",\r\n  \"instagram_handle\": \"{3}\",\r\n  \"bill_slogan\": \"{10}\",\r\n  \"logo_path\": \"{11}\",\r\n  \"printer_name\": \"{4}\",\r\n  \"bill_printer_name\": \"{5}\",\r\n  \"kot_printer_name\": \"{6}\",\r\n  \"kot_print_to_both\": {9},\r\n  \"bill_printers\": {12},\r\n  \"kot_printers\": {13},\r\n  \"non_dine_in_kot_printers\": {14},\r\n  \"printer_paper_sizes\": {15},\r\n  \"bar_printer_name\": \"{7}\",\r\n  \"delivery_printer_name\": \"{8}\",\r\n  \"default_table\": \"Table-1\",\r\n  \"printers\": {{\r\n    \"_80Series2\": \"{5}\",\r\n    \"80Series\": \"{5}\",\r\n    \"Default Bill Printer\": \"{5}\",\r\n    \"Bill Printer\": \"{5}\",\r\n    \"Billing Printer\": \"{5}\",\r\n    \"Counter Printer\": \"{5}\",\r\n    \"Kitchen Printer\": \"{6}\",\r\n    \"KOT Printer\": \"{6}\",\r\n    \"Kitchen\": \"{6}\",\r\n    \"KOT\": \"{6}\"\r\n  }},\r\n  \"polling_interval\": 300\r\n}}",
+                "{{\r\n  \"api_url\": \"https://pos.liverestro.com/api/v1\",\r\n  \"printer_token\": \"{0}\",\r\n  \"restaurant_id\": {1},\r\n  \"restaurant_name\": \"{2}\",\r\n  \"instagram_handle\": \"{3}\",\r\n  \"bill_slogan\": \"{10}\",\r\n  \"logo_path\": \"{11}\",\r\n  \"printer_name\": \"{4}\",\r\n  \"bill_printer_name\": \"{5}\",\r\n  \"kot_printer_name\": \"{6}\",\r\n  \"kot_print_to_both\": {9},\r\n  \"bill_printers\": {12},\r\n  \"kot_printers\": {13},\r\n  \"non_dine_in_kot_printers\": {14},\r\n  \"printer_paper_sizes\": {15},\r\n  \"printer_map\": {16},\r\n{17}  \"bar_printer_name\": \"{7}\",\r\n  \"delivery_printer_name\": \"{8}\",\r\n  \"default_table\": \"Table-1\",\r\n  \"printers\": {{\r\n    \"_80Series2\": \"{5}\",\r\n    \"80Series\": \"{5}\",\r\n    \"Default Bill Printer\": \"{5}\",\r\n    \"Bill Printer\": \"{5}\",\r\n    \"Billing Printer\": \"{5}\",\r\n    \"Counter Printer\": \"{5}\",\r\n    \"Kitchen Printer\": \"{6}\",\r\n    \"KOT Printer\": \"{6}\",\r\n    \"Kitchen\": \"{6}\",\r\n    \"KOT\": \"{6}\"\r\n  }},\r\n  \"polling_interval\": 300\r\n}}",
                 EscapeJson(validatedToken),
                 restId,
                 EscapeJson(existingRestName),
@@ -940,7 +1098,9 @@ public class PrinterBridgeSetup : Form
                 ToJsonStringArray(billPrinters),
                 ToJsonStringArray(kotPrinters),
                 ToJsonStringArray(tpdKotPrinters),
-                ToJsonStringMap(printerPaperSizes)
+                ToJsonStringMap(printerPaperSizes),
+                ToJsonStringMap(printerMap),
+                disableRawCutLine
             );
             
             File.WriteAllText(Path.Combine(appDir, "print-worker-config.json"), configJson);
